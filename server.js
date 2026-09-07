@@ -39,7 +39,7 @@ const storage=multer.diskStorage({
 
 const upload=multer({
  storage,
- limits:{fileSize:10*1024*1024*1024}
+ limits:{fileSize:1*1024*1024*1024}
 });
 
 let drive=null;
@@ -304,10 +304,6 @@ app.post("/upload",upload.single("video"),async(req,res)=>{
  }
 });
 
-/*
- STREAM A GOOGLE DRIVE VIDEO
- ThoVid uses a normal <video> element pointing here.
-*/
 app.get("/stream/:fileId",async(req,res)=>{
  try{
   const fileId=String(req.params.fileId||"").trim();
@@ -428,7 +424,7 @@ app.use((err,req,res,next)=>{
   if(err.code==="LIMIT_FILE_SIZE"){
    return res.status(413).json({
     success:false,
-    error:"The video is too large. Maximum size is 10 GB."
+    error:"The video is too large. Maximum size is 1 GB."
    });
   }
 
@@ -452,5 +448,6 @@ app.listen(PORT,"0.0.0.0",()=>{
  console.log(`Port: ${PORT}`);
  console.log(`Health: /health`);
  console.log(`Auth: /auth/status`);
+ console.log(`Maximum upload size: 1 GB`);
  console.log("");
 });
