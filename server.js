@@ -1,4 +1,3 @@
-
 const express=require("express");
 const cors=require("cors");
 const multer=require("multer");
@@ -19,10 +18,11 @@ if(!fs.existsSync(UPLOAD_DIR))fs.mkdirSync(UPLOAD_DIR,{recursive:true});
 
 app.use(cors({
  origin:true,
- methods:["GET","POST","OPTIONS"],
- allowedHeaders:["Content-Type","Range"],
+ methods:["GET","POST","DELETE","OPTIONS"],
+ allowedHeaders:["Content-Type","Range","Authorization"],
  exposedHeaders:["Content-Length","Content-Range","Accept-Ranges","Content-Type"]
 }));
+
 app.use(express.json());
 
 const storage=multer.diskStorage({
@@ -191,7 +191,8 @@ async function makePublic(fileId){
   console.log("Drive file made public.");
  }catch(e){
   console.error("Could not make Drive file public:",e.message);
- }
+}
+
 }
 
 app.get("/",(req,res)=>{
@@ -222,6 +223,10 @@ app.get("/auth/status",async(req,res)=>{
   });
  }
 });
+
+/* ================================
+   UPLOAD VIDEO
+================================ */
 
 app.post("/upload",upload.single("video"),async(req,res)=>{
  let localFile=null;
@@ -303,6 +308,88 @@ app.post("/upload",upload.single("video"),async(req,res)=>{
   });
  }
 });
+
+/* ================================
+   DELETE GOOGLE DRIVE VIDEO
+================================ */
+
+app.delete("/delete/:fileId",async(req,res)=>{
+ try{
+  const fileId=String(req.params.fileId||"").trim();
+
+  if(!fileId||!/^[a-zA-Z0-9_-]+$/.test(fileId)){
+   return res.status(400).json({
+    success:false,
+    error:"Invalid Google Drive file ID."
+   });
+  }
+
+  console.log("======================================");
+  console.log("Deleting Google Drive file:",fileId);
+  console.log("======================================");
+
+  const d=await getDrive();
+
+  try{
+   await d.files.delete({
+    fileId
+   });
+
+   console.log("Google Drive file deleted:",fileId);
+
+   return res.json({
+    success:true,
+    deleted:true,
+    fileId
+   });
+
+  }catch(e){
+
+   /*
+    If the file is already deleted/not found,
+    treat it as successfully deleted.
+   */
+
+   const status=e?.code||e?.response?.status;
+
+   if(status===404){
+    console.log("Google Drive file was already deleted:",fileId);
+
+    return res.json({
+     success:true,
+     deleted:true,
+     alreadyDeleted:true,
+     fileId
+    });
+   }
+
+   if(status===403){
+    console.error("Google Drive permission denied:",e.message);
+
+    return res.status(403).json({
+     success:false,
+     error:"Google Drive permission denied. The server account cannot delete this file."
+    });
+   }
+
+   throw e;
+  }
+
+ }catch(e){
+  console.error("======================================");
+  console.error("DRIVE DELETE ERROR:",e);
+  console.error("======================================");
+
+  res.status(500).json({
+   success:false,
+   error:e.message||"Could not delete Google Drive file."
+  });
+ }
+});
+
+/* ================================
+   STREAM VIDEO
+================================ */
 
 app.get("/stream/:fileId",async(req,res)=>{
  try{
@@ -417,6 +504,10 @@ app.get("/stream/:fileId",async(req,res)=>{
  }
 });
 
+/* ================================
+   ERROR HANDLER
+================================ */
+
 app.use((err,req,res,next)=>{
  console.error("SERVER ERROR:",err);
 
@@ -440,6 +531,10 @@ app.use((err,req,res,next)=>{
  });
 });
 
+/* ================================
+   START SERVER
+================================ */
+
 app.listen(PORT,"0.0.0.0",()=>{
  console.log("");
  console.log("======================================");
@@ -448,6 +543,7 @@ app.listen(PORT,"0.0.0.0",()=>{
  console.log(`Port: ${PORT}`);
  console.log(`Health: /health`);
  console.log(`Auth: /auth/status`);
+ console.log(`Delete: /delete/:fileId`);
  console.log(`Maximum upload size: 1 GB`);
  console.log("");
 });
