@@ -455,9 +455,6 @@ app.post(
 
     thumbnailDriveUrl=
      `https://drive.google.com/file/d/${thumbnailFileId}/view`;
-
-    thumbnailPreviewUrl=
-     `https://drive.google.com/uc?export=view&id=${thumbnailFileId}`;
    }
 
    cleanup(localVideo);
@@ -477,6 +474,11 @@ app.post(
 
    const baseUrl=
     `${protocol}://${req.get("host")}`;
+
+   if(thumbnailFileId){
+    thumbnailPreviewUrl=
+     `${baseUrl}/thumbnail/${encodeURIComponent(thumbnailFileId)}`;
+   }
 
    res.json({
     success:true,
@@ -736,6 +738,96 @@ app.delete(
 );
 
 /* ================================
+   STREAM THUMBNAIL
+================================ */
+
+app.get(
+ "/thumbnail/:fileId",
+ async(req,res)=>{
+
+  try{
+
+   const fileId=
+    String(req.params.fileId||"").trim();
+
+   if(
+    !fileId||
+    !/^[a-zA-Z0-9_-]+$/.test(fileId)
+   ){
+    return res.status(400)
+     .send("Invalid thumbnail file ID.");
+   }
+
+   const d=await getDrive();
+
+   const meta=await d.files.get({
+    fileId,
+    fields:"id,name,mimeType,size"
+   });
+
+   const mimeType=
+    meta.data.mimeType||
+    "image/jpeg";
+
+   const response=
+    await d.files.get(
+     {
+      fileId,
+      alt:"media"
+     },
+     {
+      responseType:"stream"
+     }
+    );
+
+   res.status(200);
+
+   res.set({
+    "Content-Type":mimeType,
+    "Cache-Control":
+     "public, max-age=3600"
+   });
+
+   response.data.on(
+    "error",
+    err=>{
+     console.error(
+      "Thumbnail stream error:",
+      err.message
+     );
+
+     if(!res.headersSent)
+      res.status(500).end();
+     else
+      res.destroy();
+    }
+   );
+
+   response.data.pipe(res);
+
+  }catch(e){
+
+   console.error(
+    "THUMBNAIL ERROR:",
+    e.message
+   );
+
+   if(!res.headersSent){
+
+    res.status(500)
+     .send(
+      "Could not load thumbnail: "+
+      e.message
+     );
+
+   }else{
+    res.destroy();
+   }
+  }
+ }
+);
+
+/* ================================
    STREAM VIDEO
 ================================ */
 
@@ -976,6 +1068,7 @@ app.listen(
   console.log(`Auth: /auth/status`);
   console.log(`Upload: /upload`);
   console.log(`Delete: /delete/:fileId`);
+  console.log(`Thumbnail: /thumbnail/:fileId`);
   console.log(`Stream: /stream/:fileId`);
   console.log(
    `Maximum upload size: 1 GB`
