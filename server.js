@@ -534,7 +534,7 @@ app.post(
 );
 
 /* ================================
-   DELETE VIDEO + THUMBNAIL
+   DELETE VIDEO + THUMBNAIL + FOLDER
 ================================ */
 
 app.delete(
@@ -592,6 +592,57 @@ app.delete(
    let videoDeleted=false;
    let thumbnailDeleted=false;
    let thumbnailAlreadyDeleted=false;
+   let folderDeleted=false;
+
+   /* ================================
+      FIND VIDEO PARENT FOLDER
+   ================================= */
+
+   let parentFolderId=null;
+
+   try{
+
+    const videoMeta=await d.files.get({
+     fileId,
+     fields:"id,name,parents"
+    });
+
+    parentFolderId=
+     videoMeta.data.parents?.[0]||null;
+
+    if(parentFolderId){
+
+     console.log(
+      "Video parent folder:",
+      parentFolderId
+     );
+
+    }else{
+
+     console.log(
+      "Video has no parent folder."
+     );
+
+    }
+
+   }catch(e){
+
+    const status=
+     e?.code||
+     e?.response?.status;
+
+    if(status===404){
+
+     console.log(
+      "Could not find video because it was already deleted."
+     );
+
+    }else{
+
+     throw e;
+
+    }
+   }
 
    /* ================================
       DELETE VIDEO
@@ -639,7 +690,9 @@ app.delete(
      });
 
     }else{
+
      throw e;
+
     }
    }
 
@@ -694,7 +747,97 @@ app.delete(
       });
 
      }else{
+
       throw e;
+
+     }
+    }
+   }
+
+   /* ================================
+      DELETE EMPTY VIDEO FOLDER
+   ================================= */
+
+   if(parentFolderId){
+
+    try{
+
+     const folderMeta=await d.files.get({
+      fileId:parentFolderId,
+      fields:"id,name,mimeType,parents"
+     });
+
+     if(
+      folderMeta.data.mimeType===
+      "application/vnd.google-apps.folder"
+     ){
+
+      const children=await d.files.list({
+       q:
+        `'${parentFolderId}' in parents and trashed=false`,
+       spaces:"drive",
+       fields:"files(id,name,mimeType)",
+       pageSize:100
+      });
+
+      const remainingFiles=
+       children.data.files||[];
+
+      if(remainingFiles.length===0){
+
+       await d.files.delete({
+        fileId:parentFolderId
+       });
+
+       console.log(
+        "Empty Google Drive video folder deleted:",
+        parentFolderId
+       );
+
+       folderDeleted=true;
+
+      }else{
+
+       console.log(
+        "Video folder was not empty, so it was kept:",
+        parentFolderId,
+        "Remaining items:",
+        remainingFiles.length
+       );
+
+      }
+
+     }
+
+    }catch(e){
+
+     const status=
+      e?.code||
+      e?.response?.status;
+
+     if(status===404){
+
+      console.log(
+       "Video folder was already deleted:",
+       parentFolderId
+      );
+
+      folderDeleted=true;
+
+     }else if(status===403){
+
+      console.error(
+       "Could not delete video folder:",
+       e.message
+      );
+
+     }else{
+
+      console.error(
+       "Folder deletion error:",
+       e.message
+      );
+
      }
     }
    }
@@ -711,6 +854,8 @@ app.delete(
       :false,
 
     thumbnailAlreadyDeleted,
+
+    folderDeleted,
 
     fileId,
 
