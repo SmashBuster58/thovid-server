@@ -206,6 +206,28 @@ async function getUploadFolder(){
  return folder.data.id;
 }
 
+async function createVideoFolder(videoName){
+ const d=await getDrive();
+ const parentFolderId=await getUploadFolder();
+
+ const folder=await d.files.create({
+  requestBody:{
+   name:videoName,
+   mimeType:"application/vnd.google-apps.folder",
+   parents:[parentFolderId]
+  },
+  fields:"id,name"
+ });
+
+ console.log(
+  "Created Google Drive video folder:",
+  folder.data.name,
+  folder.data.id
+ );
+
+ return folder.data.id;
+}
+
 async function makePublic(fileId){
  const d=await getDrive();
 
@@ -343,7 +365,13 @@ app.post(
    console.log("======================================");
 
    const d=await getDrive();
-   const folderId=await getUploadFolder();
+
+   const videoName=
+    req.body.name||
+    videoFile.originalname;
+
+   const folderId=
+    await createVideoFolder(videoName);
 
    /* ================================
       UPLOAD VIDEO TO DRIVE
