@@ -32,14 +32,17 @@ const storage=multer.diskStorage({
   const name=path.basename(file.originalname,ext)
    .replace(/[^\w\- ]/g,"")
    .replace(/\s+/g,"-")
-   .slice(0,100)||"video";
+   .slice(0,100)||"file";
+
   cb(null,Date.now()+"-"+name+ext);
  }
 });
 
 const upload=multer({
  storage,
- limits:{fileSize:1*1024*1024*1024}
+ limits:{
+  fileSize:1*1024*1024*1024
+ }
 });
 
 let drive=null;
@@ -56,15 +59,23 @@ async function getAuth(){
  if(!fs.existsSync(CREDENTIALS_PATH))
   throw new Error("credentials.json not found.");
 
- const credentials=JSON.parse(fs.readFileSync(CREDENTIALS_PATH,"utf8"));
+ const credentials=JSON.parse(
+  fs.readFileSync(CREDENTIALS_PATH,"utf8")
+ );
+
  const installed=credentials.installed||credentials.web;
 
  if(!installed)
-  throw new Error("credentials.json does not contain installed or web OAuth credentials.");
+  throw new Error(
+   "credentials.json does not contain installed or web OAuth credentials."
+  );
 
  if(fs.existsSync(TOKEN_PATH)){
   try{
-   const saved=JSON.parse(fs.readFileSync(TOKEN_PATH,"utf8"));
+   const saved=JSON.parse(
+    fs.readFileSync(TOKEN_PATH,"utf8")
+   );
+
    const token=saved.credentials||saved.tokens||saved;
 
    if(token&&token.access_token){
@@ -89,7 +100,10 @@ async function getAuth(){
         JSON.stringify({credentials:updated},null,2)
        );
       }catch(e){
-       console.log("Token refresh save skipped:",e.message);
+       console.log(
+        "Token refresh save skipped:",
+        e.message
+       );
       }
      });
     }
@@ -97,7 +111,10 @@ async function getAuth(){
     return auth;
    }
   }catch(e){
-   console.log("Saved token could not be used:",e.message);
+   console.log(
+    "Saved token could not be used:",
+    e.message
+   );
   }
  }
 
@@ -115,15 +132,24 @@ async function getAuth(){
  });
 
  if(!auth.credentials?.access_token)
-  throw new Error("Google OAuth did not return an access token.");
+  throw new Error(
+   "Google OAuth did not return an access token."
+  );
 
  try{
   fs.writeFileSync(
    TOKEN_PATH,
-   JSON.stringify({credentials:auth.credentials},null,2)
+   JSON.stringify(
+    {credentials:auth.credentials},
+    null,
+    2
+   )
   );
  }catch(e){
-  console.log("Could not save token:",e.message);
+  console.log(
+   "Could not save token:",
+   e.message
+  );
  }
 
  console.log("Google authorization successful.");
@@ -138,7 +164,9 @@ async function getDrive(){
 
  console.log(
   "Drive auth:",
-  auth.credentials?.access_token?"ACCESS TOKEN FOUND":"NO ACCESS TOKEN"
+  auth.credentials?.access_token
+   ?"ACCESS TOKEN FOUND"
+   :"NO ACCESS TOKEN"
  );
 
  drive=google.drive({
@@ -170,7 +198,10 @@ async function getUploadFolder(){
   fields:"id,name"
  });
 
- console.log("Created Google Drive folder:",folder.data.name);
+ console.log(
+  "Created Google Drive folder:",
+  folder.data.name
+ );
 
  return folder.data.id;
 }
@@ -188,15 +219,23 @@ async function makePublic(fileId){
    fields:"id"
   });
 
-  console.log("Drive file made public.");
- }catch(e){
-  console.error("Could not make Drive file public:",e.message);
-}
+  console.log(
+   "Drive file made public:",
+   fileId
+  );
 
+ }catch(e){
+  console.error(
+   "Could not make Drive file public:",
+   e.message
+  );
+ }
 }
 
 app.get("/",(req,res)=>{
- res.send("ThoVid upload server is running.");
+ res.send(
+  "ThoVid upload server is running."
+ );
 });
 
 app.get("/health",(req,res)=>{
@@ -214,8 +253,12 @@ app.get("/auth/status",async(req,res)=>{
    authenticated:!!auth.credentials?.access_token,
    hasRefreshToken:!!auth.credentials?.refresh_token
   });
+
  }catch(e){
-  console.error("AUTH STATUS ERROR:",e);
+  console.error(
+   "AUTH STATUS ERROR:",
+   e
+  );
 
   res.status(500).json({
    authenticated:false,
@@ -225,325 +268,679 @@ app.get("/auth/status",async(req,res)=>{
 });
 
 /* ================================
-   UPLOAD VIDEO
+   UPLOAD VIDEO + THUMBNAIL
 ================================ */
 
-app.post("/upload",upload.single("video"),async(req,res)=>{
- let localFile=null;
-
- try{
-  if(!req.file){
-   return res.status(400).json({
-    success:false,
-    error:"No video file was uploaded."
-   });
+app.post(
+ "/upload",
+ upload.fields([
+  {
+   name:"video",
+   maxCount:1
+  },
+  {
+   name:"thumbnail",
+   maxCount:1
   }
+ ]),
+ async(req,res)=>{
 
-  localFile=req.file.path;
-
-  console.log("======================================");
-  console.log("Uploading:",req.file.originalname);
-  console.log("Size:",req.file.size,"bytes");
-  console.log("Type:",req.file.mimetype);
-  console.log("======================================");
-
-  const d=await getDrive();
-  const folderId=await getUploadFolder();
-
-  const result=await d.files.create({
-   requestBody:{
-    name:req.body.name||req.file.originalname,
-    parents:[folderId],
-    description:"Uploaded through ThoVid"
-   },
-   media:{
-    mimeType:req.file.mimetype,
-    body:fs.createReadStream(localFile)
-   },
-   fields:"id,name,mimeType,size"
-  });
-
-  const fileId=result.data.id;
-
-  if(!fileId)
-   throw new Error("Google Drive did not return a file ID.");
-
-  console.log("Google Drive file created:",fileId);
-
-  await makePublic(fileId);
-
-  cleanup(localFile);
-  localFile=null;
-
-  const forwardedProto=req.headers["x-forwarded-proto"];
-  const protocol=forwardedProto
-   ? String(forwardedProto).split(",")[0].trim()
-   : req.protocol;
-
-  const baseUrl=`${protocol}://${req.get("host")}`;
-
-  res.json({
-   success:true,
-   fileId,
-   name:result.data.name,
-   mimeType:result.data.mimeType,
-   size:result.data.size||req.file.size,
-   driveUrl:`https://drive.google.com/file/d/${fileId}/view`,
-   previewUrl:`https://drive.google.com/file/d/${fileId}/preview`,
-   streamUrl:`${baseUrl}/stream/${fileId}`
-  });
-
-  console.log("Upload complete.");
-
- }catch(e){
-  console.error("======================================");
-  console.error("UPLOAD ERROR:",e);
-  console.error("======================================");
-
-  cleanup(localFile);
-
-  res.status(500).json({
-   success:false,
-   error:e.message||"Upload failed."
-  });
- }
-});
-
-/* ================================
-   DELETE GOOGLE DRIVE VIDEO
-================================ */
-
-app.delete("/delete/:fileId",async(req,res)=>{
- try{
-  const fileId=String(req.params.fileId||"").trim();
-
-  if(!fileId||!/^[a-zA-Z0-9_-]+$/.test(fileId)){
-   return res.status(400).json({
-    success:false,
-    error:"Invalid Google Drive file ID."
-   });
-  }
-
-  console.log("======================================");
-  console.log("Deleting Google Drive file:",fileId);
-  console.log("======================================");
-
-  const d=await getDrive();
+  let localVideo=null;
+  let localThumbnail=null;
 
   try{
-   await d.files.delete({
-    fileId
+   const videoFile=req.files?.video?.[0];
+   const thumbnailFile=req.files?.thumbnail?.[0];
+
+   if(!videoFile){
+    return res.status(400).json({
+     success:false,
+     error:"No video file was uploaded."
+    });
+   }
+
+   localVideo=videoFile.path;
+
+   if(thumbnailFile){
+    localThumbnail=thumbnailFile.path;
+   }
+
+   console.log("======================================");
+   console.log(
+    "Uploading video:",
+    videoFile.originalname
+   );
+   console.log(
+    "Video size:",
+    videoFile.size,
+    "bytes"
+   );
+   console.log(
+    "Video type:",
+    videoFile.mimetype
+   );
+
+   if(thumbnailFile){
+    console.log(
+     "Uploading thumbnail:",
+     thumbnailFile.originalname
+    );
+    console.log(
+     "Thumbnail size:",
+     thumbnailFile.size,
+     "bytes"
+    );
+    console.log(
+     "Thumbnail type:",
+     thumbnailFile.mimetype
+    );
+   }else{
+    console.log(
+     "No thumbnail uploaded."
+    );
+   }
+
+   console.log("======================================");
+
+   const d=await getDrive();
+   const folderId=await getUploadFolder();
+
+   /* ================================
+      UPLOAD VIDEO TO DRIVE
+   ================================= */
+
+   const videoResult=await d.files.create({
+    requestBody:{
+     name:req.body.name||videoFile.originalname,
+     parents:[folderId],
+     description:"ThoVid video"
+    },
+    media:{
+     mimeType:videoFile.mimetype,
+     body:fs.createReadStream(localVideo)
+    },
+    fields:"id,name,mimeType,size"
    });
 
-   console.log("Google Drive file deleted:",fileId);
+   const fileId=videoResult.data.id;
 
-   return res.json({
+   if(!fileId)
+    throw new Error(
+     "Google Drive did not return a video file ID."
+    );
+
+   console.log(
+    "Google Drive video created:",
+    fileId
+   );
+
+   await makePublic(fileId);
+
+   /* ================================
+      UPLOAD THUMBNAIL TO DRIVE
+   ================================= */
+
+   let thumbnailFileId=null;
+   let thumbnailDriveUrl=null;
+   let thumbnailPreviewUrl=null;
+
+   if(thumbnailFile){
+    const thumbnailResult=await d.files.create({
+     requestBody:{
+      name:
+       req.body.thumbnailName||
+       thumbnailFile.originalname,
+      parents:[folderId],
+      description:"ThoVid video thumbnail"
+     },
+     media:{
+      mimeType:thumbnailFile.mimetype,
+      body:fs.createReadStream(localThumbnail)
+     },
+     fields:"id,name,mimeType,size"
+    });
+
+    thumbnailFileId=thumbnailResult.data.id;
+
+    if(!thumbnailFileId)
+     throw new Error(
+      "Google Drive did not return a thumbnail file ID."
+     );
+
+    console.log(
+     "Google Drive thumbnail created:",
+     thumbnailFileId
+    );
+
+    await makePublic(thumbnailFileId);
+
+    thumbnailDriveUrl=
+     `https://drive.google.com/file/d/${thumbnailFileId}/view`;
+
+    thumbnailPreviewUrl=
+     `https://drive.google.com/uc?export=view&id=${thumbnailFileId}`;
+   }
+
+   cleanup(localVideo);
+   localVideo=null;
+
+   cleanup(localThumbnail);
+   localThumbnail=null;
+
+   const forwardedProto=
+    req.headers["x-forwarded-proto"];
+
+   const protocol=forwardedProto
+    ?String(forwardedProto)
+      .split(",")[0]
+      .trim()
+    :req.protocol;
+
+   const baseUrl=
+    `${protocol}://${req.get("host")}`;
+
+   res.json({
+    success:true,
+
+    fileId,
+
+    name:videoResult.data.name,
+
+    mimeType:videoResult.data.mimeType,
+
+    size:
+     videoResult.data.size||
+     videoFile.size,
+
+    driveUrl:
+     `https://drive.google.com/file/d/${fileId}/view`,
+
+    previewUrl:
+     `https://drive.google.com/file/d/${fileId}/preview`,
+
+    streamUrl:
+     `${baseUrl}/stream/${fileId}`,
+
+    thumbnailFileId,
+
+    thumbnailDriveUrl,
+
+    thumbnailPreviewUrl
+   });
+
+   console.log(
+    "Upload complete."
+   );
+
+  }catch(e){
+
+   console.error("======================================");
+   console.error(
+    "UPLOAD ERROR:",
+    e
+   );
+   console.error("======================================");
+
+   cleanup(localVideo);
+   cleanup(localThumbnail);
+
+   res.status(500).json({
+    success:false,
+    error:e.message||"Upload failed."
+   });
+  }
+ }
+);
+
+/* ================================
+   DELETE VIDEO + THUMBNAIL
+================================ */
+
+app.delete(
+ "/delete/:fileId",
+ async(req,res)=>{
+
+  try{
+   const fileId=
+    String(req.params.fileId||"").trim();
+
+   const thumbnailFileId=
+    String(
+     req.query.thumbnailFileId||""
+    ).trim();
+
+   if(
+    !fileId||
+    !/^[a-zA-Z0-9_-]+$/.test(fileId)
+   ){
+    return res.status(400).json({
+     success:false,
+     error:"Invalid Google Drive video file ID."
+    });
+   }
+
+   if(
+    thumbnailFileId&&
+    !/^[a-zA-Z0-9_-]+$/.test(
+     thumbnailFileId
+    )
+   ){
+    return res.status(400).json({
+     success:false,
+     error:"Invalid Google Drive thumbnail file ID."
+    });
+   }
+
+   console.log("======================================");
+   console.log(
+    "Deleting Google Drive video:",
+    fileId
+   );
+
+   if(thumbnailFileId){
+    console.log(
+     "Deleting Google Drive thumbnail:",
+     thumbnailFileId
+    );
+   }
+
+   console.log("======================================");
+
+   const d=await getDrive();
+
+   let videoDeleted=false;
+   let thumbnailDeleted=false;
+   let thumbnailAlreadyDeleted=false;
+
+   /* ================================
+      DELETE VIDEO
+   ================================= */
+
+   try{
+
+    await d.files.delete({
+     fileId
+    });
+
+    console.log(
+     "Google Drive video deleted:",
+     fileId
+    );
+
+    videoDeleted=true;
+
+   }catch(e){
+
+    const status=
+     e?.code||
+     e?.response?.status;
+
+    if(status===404){
+
+     console.log(
+      "Google Drive video was already deleted:",
+      fileId
+     );
+
+     videoDeleted=true;
+
+    }else if(status===403){
+
+     console.error(
+      "Google Drive permission denied:",
+      e.message
+     );
+
+     return res.status(403).json({
+      success:false,
+      error:
+       "Google Drive permission denied. The server account cannot delete this video."
+     });
+
+    }else{
+     throw e;
+    }
+   }
+
+   /* ================================
+      DELETE THUMBNAIL
+   ================================= */
+
+   if(thumbnailFileId){
+
+    try{
+
+     await d.files.delete({
+      fileId:thumbnailFileId
+     });
+
+     console.log(
+      "Google Drive thumbnail deleted:",
+      thumbnailFileId
+     );
+
+     thumbnailDeleted=true;
+
+    }catch(e){
+
+     const status=
+      e?.code||
+      e?.response?.status;
+
+     if(status===404){
+
+      console.log(
+       "Google Drive thumbnail was already deleted:",
+       thumbnailFileId
+      );
+
+      thumbnailDeleted=true;
+      thumbnailAlreadyDeleted=true;
+
+     }else if(status===403){
+
+      console.error(
+       "Google Drive thumbnail permission denied:",
+       e.message
+      );
+
+      return res.status(403).json({
+       success:false,
+       videoDeleted,
+       thumbnailDeleted:false,
+       error:
+        "Video was deleted, but Google Drive permission was denied for the thumbnail."
+      });
+
+     }else{
+      throw e;
+     }
+    }
+   }
+
+   res.json({
     success:true,
     deleted:true,
-    fileId
+
+    videoDeleted,
+
+    thumbnailDeleted:
+     thumbnailFileId
+      ?thumbnailDeleted
+      :false,
+
+    thumbnailAlreadyDeleted,
+
+    fileId,
+
+    thumbnailFileId:
+     thumbnailFileId||null
    });
 
   }catch(e){
 
-   /*
-    If the file is already deleted/not found,
-    treat it as successfully deleted.
-   */
+   console.error("======================================");
+   console.error(
+    "DRIVE DELETE ERROR:",
+    e
+   );
+   console.error("======================================");
 
-   const status=e?.code||e?.response?.status;
-
-   if(status===404){
-    console.log("Google Drive file was already deleted:",fileId);
-
-    return res.json({
-     success:true,
-     deleted:true,
-     alreadyDeleted:true,
-     fileId
-    });
-   }
-
-   if(status===403){
-    console.error("Google Drive permission denied:",e.message);
-
-    return res.status(403).json({
-     success:false,
-     error:"Google Drive permission denied. The server account cannot delete this file."
-    });
-   }
-
-   throw e;
+   res.status(500).json({
+    success:false,
+    error:
+     e.message||
+     "Could not delete Google Drive files."
+   });
   }
-
- }catch(e){
-  console.error("======================================");
-  console.error("DRIVE DELETE ERROR:",e);
-  console.error("======================================");
-
-  res.status(500).json({
-   success:false,
-   error:e.message||"Could not delete Google Drive file."
-  });
  }
-});
+);
 
 /* ================================
    STREAM VIDEO
 ================================ */
 
-app.get("/stream/:fileId",async(req,res)=>{
- try{
-  const fileId=String(req.params.fileId||"").trim();
+app.get(
+ "/stream/:fileId",
+ async(req,res)=>{
 
-  if(!fileId||!/^[a-zA-Z0-9_-]+$/.test(fileId))
-   return res.status(400).send("Invalid file ID.");
+  try{
 
-  const d=await getDrive();
+   const fileId=
+    String(req.params.fileId||"").trim();
 
-  const meta=await d.files.get({
-   fileId,
-   fields:"id,name,mimeType,size,capabilities"
-  });
+   if(
+    !fileId||
+    !/^[a-zA-Z0-9_-]+$/.test(fileId)
+   ){
+    return res.status(400)
+     .send("Invalid file ID.");
+   }
 
-  const mimeType=meta.data.mimeType||"video/mp4";
-  const size=Number(meta.data.size||0);
+   const d=await getDrive();
 
-  if(!size)
-   return res.status(404).send("Video size is unavailable.");
+   const meta=await d.files.get({
+    fileId,
+    fields:"id,name,mimeType,size,capabilities"
+   });
 
-  const range=req.headers.range;
+   const mimeType=
+    meta.data.mimeType||
+    "video/mp4";
 
-  if(range){
-   const match=range.match(/bytes=(\d*)-(\d*)/);
+   const size=
+    Number(meta.data.size||0);
 
-   if(!match)
-    return res.status(416)
-     .set("Content-Range",`bytes */${size}`)
-     .end();
+   if(!size)
+    return res.status(404)
+     .send("Video size is unavailable.");
 
-   let start=match[1]===""?0:Number(match[1]);
-   let end=match[2]===""?size-1:Number(match[2]);
+   const range=req.headers.range;
 
-   if(start>=size||end>=size||start>end)
-    return res.status(416)
-     .set("Content-Range",`bytes */${size}`)
-     .end();
+   if(range){
 
-   const length=end-start+1;
+    const match=
+     range.match(/bytes=(\d*)-(\d*)/);
 
-   const response=await d.files.get(
-    {
-     fileId,
-     alt:"media"
-    },
-    {
-     responseType:"stream",
-     headers:{
-      Range:`bytes=${start}-${end}`
-     }
+    if(!match)
+     return res.status(416)
+      .set(
+       "Content-Range",
+       `bytes */${size}`
+      )
+      .end();
+
+    let start=
+     match[1]===""
+      ?0
+      :Number(match[1]);
+
+    let end=
+     match[2]===""
+      ?size-1
+      :Number(match[2]);
+
+    if(
+     start>=size||
+     end>=size||
+     start>end
+    ){
+     return res.status(416)
+      .set(
+       "Content-Range",
+       `bytes */${size}`
+      )
+      .end();
     }
-   );
 
-   res.status(206);
+    const length=
+     end-start+1;
+
+    const response=
+     await d.files.get(
+      {
+       fileId,
+       alt:"media"
+      },
+      {
+       responseType:"stream",
+       headers:{
+        Range:`bytes=${start}-${end}`
+       }
+      }
+     );
+
+    res.status(206);
+
+    res.set({
+     "Content-Type":mimeType,
+     "Content-Length":String(length),
+     "Content-Range":
+      `bytes ${start}-${end}/${size}`,
+     "Accept-Ranges":"bytes",
+     "Cache-Control":
+      "public, max-age=3600"
+    });
+
+    response.data.on(
+     "error",
+     err=>{
+      console.error(
+       "Drive range stream error:",
+       err.message
+      );
+
+      if(!res.headersSent)
+       res.status(500).end();
+      else
+       res.destroy();
+     }
+    );
+
+    response.data.pipe(res);
+    return;
+   }
+
+   const response=
+    await d.files.get(
+     {
+      fileId,
+      alt:"media"
+     },
+     {
+      responseType:"stream"
+     }
+    );
+
+   res.status(200);
 
    res.set({
     "Content-Type":mimeType,
-    "Content-Length":String(length),
-    "Content-Range":`bytes ${start}-${end}/${size}`,
+    "Content-Length":String(size),
     "Accept-Ranges":"bytes",
-    "Cache-Control":"public, max-age=3600"
+    "Cache-Control":
+     "public, max-age=3600"
    });
 
-   response.data.on("error",err=>{
-    console.error("Drive range stream error:",err.message);
+   response.data.on(
+    "error",
+    err=>{
+     console.error(
+      "Drive stream error:",
+      err.message
+     );
 
-    if(!res.headersSent)res.status(500).end();
-    else res.destroy();
-   });
+     if(!res.headersSent)
+      res.status(500).end();
+     else
+      res.destroy();
+    }
+   );
 
    response.data.pipe(res);
-   return;
-  }
 
-  const response=await d.files.get(
-   {
-    fileId,
-    alt:"media"
-   },
-   {
-    responseType:"stream"
+  }catch(e){
+
+   console.error(
+    "STREAM ERROR:",
+    e.message
+   );
+
+   if(!res.headersSent){
+
+    res.status(500)
+     .send(
+      "Could not stream video: "+
+      e.message
+     );
+
+   }else{
+    res.destroy();
    }
-  );
-
-  res.status(200);
-
-  res.set({
-   "Content-Type":mimeType,
-   "Content-Length":String(size),
-   "Accept-Ranges":"bytes",
-   "Cache-Control":"public, max-age=3600"
-  });
-
-  response.data.on("error",err=>{
-   console.error("Drive stream error:",err.message);
-
-   if(!res.headersSent)res.status(500).end();
-   else res.destroy();
-  });
-
-  response.data.pipe(res);
-
- }catch(e){
-  console.error("STREAM ERROR:",e.message);
-
-  if(!res.headersSent){
-   res.status(500).send("Could not stream video: "+e.message);
-  }else{
-   res.destroy();
   }
  }
-});
+);
 
 /* ================================
    ERROR HANDLER
 ================================ */
 
-app.use((err,req,res,next)=>{
- console.error("SERVER ERROR:",err);
+app.use(
+ (err,req,res,next)=>{
 
- if(err instanceof multer.MulterError){
-  if(err.code==="LIMIT_FILE_SIZE"){
-   return res.status(413).json({
+  console.error(
+   "SERVER ERROR:",
+   err
+  );
+
+  if(err instanceof multer.MulterError){
+
+   if(err.code==="LIMIT_FILE_SIZE"){
+
+    return res.status(413).json({
+     success:false,
+     error:
+      "The video or thumbnail is too large. Maximum size is 1 GB."
+    });
+   }
+
+   return res.status(400).json({
     success:false,
-    error:"The video is too large. Maximum size is 1 GB."
+    error:err.message
    });
   }
 
-  return res.status(400).json({
+  res.status(500).json({
    success:false,
-   error:err.message
+   error:"Server error."
   });
  }
-
- res.status(500).json({
-  success:false,
-  error:"Server error."
- });
-});
+);
 
 /* ================================
    START SERVER
 ================================ */
 
-app.listen(PORT,"0.0.0.0",()=>{
- console.log("");
- console.log("======================================");
- console.log(" ThoVid Google Drive Upload Server");
- console.log("======================================");
- console.log(`Port: ${PORT}`);
- console.log(`Health: /health`);
- console.log(`Auth: /auth/status`);
- console.log(`Delete: /delete/:fileId`);
- console.log(`Maximum upload size: 1 GB`);
- console.log("");
-});
+app.listen(
+ PORT,
+ "0.0.0.0",
+ ()=>{
+
+  console.log("");
+  console.log("======================================");
+  console.log(
+   " ThoVid Google Drive Upload Server"
+  );
+  console.log("======================================");
+  console.log(`Port: ${PORT}`);
+  console.log(`Health: /health`);
+  console.log(`Auth: /auth/status`);
+  console.log(`Upload: /upload`);
+  console.log(`Delete: /delete/:fileId`);
+  console.log(`Stream: /stream/:fileId`);
+  console.log(
+   `Maximum upload size: 1 GB`
+  );
+  console.log("");
+ }
+);
