@@ -307,6 +307,17 @@ app.post(
  ]),
  async(req,res)=>{
 
+  console.log("UPLOAD BODY:",req.body);
+  console.log("UPLOAD FILES:",req.files);
+  console.log(
+   "VIDEO:",
+   req.files?.video?.[0]
+  );
+  console.log(
+   "THUMBNAIL:",
+   req.files?.thumbnail?.[0]
+  );
+
   let localVideo=null;
   let localThumbnail=null;
 
