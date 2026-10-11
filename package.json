@@ -1,10 +1,11 @@
 {
   "name": "thovidserver",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "ThoVid video upload and streaming server",
+  "main": "server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node server.js",
+    "check": "node --check server.js"
   },
   "keywords": [],
   "author": "",
@@ -14,6 +15,7 @@
     "@google-cloud/local-auth": "^3.0.1",
     "cors": "^2.8.6",
     "express": "^5.2.1",
+    "ffmpeg-static": "^5.2.0",
     "googleapis": "^178.0.0",
     "multer": "^2.3.0"
   }
