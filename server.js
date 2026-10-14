@@ -1,15 +1,13 @@
+
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
 const crypto = require("crypto");
-const { spawn } = require("child_process");
 const { pipeline } = require("stream");
 const { promisify } = require("util");
 const pipelineAsync = promisify(pipeline);
-const ffmpegPath = require("ffmpeg-static");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
 
@@ -22,12 +20,9 @@ const TOKEN_PATH = path.join(ROOT, "token.json");
 const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
-const MEMORY_CONVERSION_LIMIT = 0.70;
-const FFMPEG_TIMEOUT_MS = 15 * 60 * 1000;
 
 let drive = null;
 let activeUploads = 0;
-let activeConversions = 0;
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
@@ -101,171 +96,13 @@ function uploadGate(req, res, next) {
     activeUploads = Math.max(0, activeUploads - 1);
   };
 
+  req.releaseUploadGate = release;
   res.once("finish", release);
-  res.once("close", release);
-  req.once("aborted", release);
+  res.once("close", () => {
+    if (req.uploadHandlerDone) release();
+  });
 
   next();
-}
-
-function getMemoryStats() {
-  let limit = 0;
-  let used = 0;
-
-  try {
-    const max = fs.readFileSync(
-      "/sys/fs/cgroup/memory.max", "utf8"
-    ).trim();
-
-    const current = fs.readFileSync(
-      "/sys/fs/cgroup/memory.current", "utf8"
-    ).trim();
-
-    if (max !== "max") {
-      limit = Number(max);
-      used = Number(current);
-    }
-  } catch {}
-
-  if (!(limit > 0)) {
-    try {
-      limit = Number(fs.readFileSync(
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes", "utf8"
-      ).trim());
-
-      used = Number(fs.readFileSync(
-        "/sys/fs/cgroup/memory/memory.usage_in_bytes", "utf8"
-      ).trim());
-
-      if (limit > os.totalmem() * 4) limit = 0;
-    } catch {}
-  }
-
-  if (!(limit > 0)) {
-    limit = os.totalmem();
-    used = process.memoryUsage().rss;
-  }
-
-  return {
-    limit,
-    used,
-    percent: limit > 0 ? used / limit : 1
-  };
-}
-
-function enoughDisk(requiredBytes) {
-  try {
-    const stat = fs.statfsSync(UPLOAD_DIR);
-    return stat.bavail * stat.bsize >= requiredBytes;
-  } catch {
-    return false;
-  }
-}
-
-async function convertTo240p(inputPath, inputSize) {
-  if (!ffmpegPath) {
-    throw new Error("FFmpeg is missing. Install ffmpeg-static and redeploy.");
-  }
-
-  if (activeConversions > 0) {
-    throw new Error("Another conversion is already running.");
-  }
-
-  const memory = getMemoryStats();
-
-  if (memory.percent >= MEMORY_CONVERSION_LIMIT) {
-    throw new Error(
-      `Conversion skipped to protect RAM (${Math.round(memory.percent * 100)}% used).`
-    );
-  }
-
-  const required = Math.max(
-    150 * 1024 * 1024,
-    Math.ceil(Number(inputSize || 0) * 0.25)
-  );
-
-  if (!enoughDisk(required)) {
-    throw new Error("Insufficient temporary disk space for conversion.");
-  }
-
-  const outputPath = path.join(
-    UPLOAD_DIR,
-    `240p-${crypto.randomBytes(10).toString("hex")}.mp4`
-  );
-
-  activeConversions++;
-
-  try {
-    await new Promise((resolve, reject) => {
-      const args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-threads", "1", "-filter_threads", "1",
-        "-i", inputPath,
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf",
-        "scale=w='min(426,iw)':h='min(240,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-r", "24",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
-        "-pix_fmt", "yuv420p", "-threads", "1",
-        "-c:a", "aac", "-b:a", "64k", "-ac", "2",
-        "-movflags", "+faststart",
-        "-f", "mp4", outputPath
-      ];
-
-      let stderr = "";
-      let settled = false;
-      let timer;
-
-      const finish = error => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        error ? reject(error) : resolve();
-      };
-
-      const child = spawn(ffmpegPath, args, {
-        stdio: ["ignore", "ignore", "pipe"]
-      });
-
-      timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        finish(new Error("FFmpeg conversion timed out."));
-      }, FFMPEG_TIMEOUT_MS);
-
-      child.stderr.on("data", chunk => {
-        stderr = (stderr + chunk.toString()).slice(-3000);
-      });
-
-      child.once("error", finish);
-
-      child.once("close", code => {
-        if (code !== 0) {
-          return finish(new Error(
-            `FFmpeg exited with code ${code}: ${stderr}`
-          ));
-        }
-
-        try {
-          const stat = fs.statSync(outputPath);
-
-          if (!stat.isFile() || stat.size < 1) {
-            return finish(new Error("FFmpeg created an empty file."));
-          }
-
-          finish();
-        } catch (error) {
-          finish(error);
-        }
-      });
-    });
-
-    return outputPath;
-  } catch (error) {
-    cleanup(outputPath);
-    throw error;
-  } finally {
-    activeConversions = Math.max(0, activeConversions - 1);
-  }
 }
 
 async function getAuth() {
@@ -391,20 +228,66 @@ async function getUploadFolder() {
   return folder.data.id;
 }
 
-async function createVideoFolder(videoName) {
+function safeUploadId(value) {
+  const id = String(value || "").trim();
+  return /^[a-zA-Z0-9_-]{8,100}$/.test(id) ? id : crypto.randomUUID();
+}
+
+async function findByAppProperty(key, value, mimeType) {
   const d = await getDrive();
+  const safeKey = String(key).replace(/[^a-zA-Z0-9_-]/g, "");
+  const safeValue = String(value).replace(/[^a-zA-Z0-9_-]/g, "");
+  const mimeClause = mimeType ? ` and mimeType='${mimeType}'` : "";
+
+  const result = await d.files.list({
+    q: `appProperties has { key='${safeKey}' and value='${safeValue}' }${mimeClause} and trashed=false`,
+    spaces: "drive",
+    fields: "files(id,name,mimeType,size,parents,appProperties)",
+    pageSize: 10,
+    orderBy: "createdTime"
+  });
+
+  return result.data.files || [];
+}
+
+async function createOrFindVideoFolder(videoName, uploadId) {
+  const d = await getDrive();
+
+  const existing = await findByAppProperty(
+    "thovidUploadId",
+    uploadId,
+    "application/vnd.google-apps.folder"
+  );
+
+  if (existing.length) return existing[0].id;
+
   const parentFolderId = await getUploadFolder();
 
   const folder = await d.files.create({
     requestBody: {
       name: videoName,
       mimeType: "application/vnd.google-apps.folder",
-      parents: [parentFolderId]
+      parents: [parentFolderId],
+      appProperties: { thovidUploadId: uploadId }
     },
     fields: "id,name"
   });
 
   return folder.data.id;
+}
+
+async function findExistingUpload(uploadId) {
+  const matches = await findByAppProperty("thovidUploadId", uploadId);
+  return matches.find(
+    file => file.mimeType !== "application/vnd.google-apps.folder"
+  ) || null;
+}
+
+async function findExistingThumbnail(uploadId) {
+  const matches = await findByAppProperty("thovidThumbnailFor", uploadId);
+  return matches.find(
+    file => file.mimeType !== "application/vnd.google-apps.folder"
+  ) || null;
 }
 
 async function makePublic(fileId) {
@@ -429,20 +312,13 @@ app.get("/", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
-  const memory = getMemoryStats();
-
   res.json({
     ok: true,
     service: "ThoVid Google Drive Upload Server",
     uptimeSeconds: Math.round(process.uptime()),
-    memory: {
-      usedBytes: memory.used,
-      limitBytes: memory.limit,
-      usedPercent: Math.round(memory.percent * 100)
-    },
+    processMemoryBytes: process.memoryUsage().rss,
     activeUploads,
-    activeConversions,
-    ffmpegAvailable: !!ffmpegPath
+    playbackQuality: "original"
   });
 });
 
@@ -474,10 +350,6 @@ app.post(
   async (req, res) => {
     let localVideo = null;
     let localThumbnail = null;
-    let localLowQuality = null;
-    let createdVideoId = null;
-    let createdThumbnailId = null;
-    let lowQualityFileId = null;
 
     try {
       const videoFile = req.files?.video?.[0];
@@ -494,123 +366,86 @@ app.post(
       localThumbnail = thumbnailFile?.path || null;
 
       const d = await getDrive();
-      const videoName = req.body.name || videoFile.originalname;
-      const folderId = await createVideoFolder(videoName);
+      const uploadId = safeUploadId(req.body.uploadId);
+      const videoName = String(
+        req.body.name || videoFile.originalname
+      ).slice(0, 240);
 
-      const videoResult = await d.files.create({
-        requestBody: {
-          name: videoName,
-          parents: [folderId],
-          description: "ThoVid video"
-        },
-        media: {
-          mimeType: videoFile.mimetype || "application/octet-stream",
-          body: fs.createReadStream(localVideo)
-        },
-        fields: "id,name,mimeType,size"
-      });
+      let existingVideo = await findExistingUpload(uploadId);
+      let fileId;
+      let folderId;
+      let videoMeta;
 
-      const fileId = videoResult.data.id;
-      createdVideoId = fileId;
+      if (existingVideo) {
+        fileId = existingVideo.id;
+        folderId = existingVideo.parents?.[0] || null;
+        videoMeta = existingVideo;
 
-      if (!fileId) {
-        throw new Error("Google Drive did not return a video file ID.");
-      }
-
-      await makePublic(fileId);
-
-      try {
-        console.log("Checking whether 240p conversion is safe...");
-
-        localLowQuality = await convertTo240p(
-          localVideo,
-          videoFile.size
+        console.log(
+          "Retry detected; reusing existing video:",
+          fileId,
+          "uploadId:",
+          uploadId
         );
+      } else {
+        folderId = await createOrFindVideoFolder(videoName, uploadId);
 
-        const lowResult = await d.files.create({
+        const videoResult = await d.files.create({
           requestBody: {
-            name: `${path.parse(videoName).name}-240p.mp4`,
+            name: videoName,
             parents: [folderId],
-            description: "ThoVid 240p playback copy",
-            appProperties: {
-              thovidOriginalFileId: fileId,
-              thovidQuality: "240p"
-            }
+            description: "ThoVid video",
+            appProperties: { thovidUploadId: uploadId }
           },
           media: {
-            mimeType: "video/mp4",
-            body: fs.createReadStream(localLowQuality)
+            mimeType: videoFile.mimetype || "application/octet-stream",
+            body: fs.createReadStream(localVideo)
           },
-          fields: "id,name,mimeType,size"
+          fields: "id,name,mimeType,size,parents,appProperties"
         });
 
-        lowQualityFileId = lowResult.data.id;
+        videoMeta = videoResult.data;
+        fileId = videoMeta.id;
 
-        if (!lowQualityFileId) {
-          throw new Error("Google Drive did not return the 240p file ID.");
+        if (!fileId) {
+          throw new Error("Google Drive did not return a video file ID.");
         }
 
-        await makePublic(lowQualityFileId);
-
-        await d.files.update({
-          fileId,
-          requestBody: {
-            appProperties: { thovid240pId: lowQualityFileId }
-          },
-          fields: "id,appProperties"
-        });
-
-        console.log("240p playback copy created:", lowQualityFileId);
-      } catch (conversionError) {
-        console.error(
-          "240p conversion skipped/failed; original is preserved:",
-          conversionError.message
-        );
-
-        if (lowQualityFileId) {
-          try {
-            await d.files.delete({ fileId: lowQualityFileId });
-          } catch (deleteError) {
-            console.error(
-              "Could not delete failed 240p copy:",
-              deleteError.message
-            );
-          }
-
-          lowQualityFileId = null;
-        }
-      } finally {
-        cleanup(localLowQuality);
-        localLowQuality = null;
+        await makePublic(fileId);
       }
 
-      let thumbnailFileId = null;
-      let thumbnailDriveUrl = null;
-      let thumbnailPreviewUrl = null;
+      let thumbnailMeta = await findExistingThumbnail(uploadId);
+      let thumbnailFileId = thumbnailMeta?.id || null;
 
-      if (thumbnailFile) {
+      let thumbnailDriveUrl = thumbnailFileId
+        ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
+        : null;
+
+      if (!thumbnailFileId && thumbnailFile && localThumbnail && folderId) {
         const thumbnailResult = await d.files.create({
           requestBody: {
-            name: req.body.thumbnailName || thumbnailFile.originalname,
+            name: String(
+              req.body.thumbnailName || thumbnailFile.originalname
+            ).slice(0, 240),
             parents: [folderId],
-            description: "ThoVid video thumbnail"
+            description: "ThoVid video thumbnail",
+            appProperties: { thovidThumbnailFor: uploadId }
           },
           media: {
             mimeType: thumbnailFile.mimetype || "image/jpeg",
             body: fs.createReadStream(localThumbnail)
           },
-          fields: "id,name,mimeType,size"
+          fields: "id,name,mimeType,size,appProperties"
         });
 
-        thumbnailFileId = thumbnailResult.data.id;
-        createdThumbnailId = thumbnailFileId;
+        thumbnailMeta = thumbnailResult.data;
+        thumbnailFileId = thumbnailMeta.id;
 
         if (!thumbnailFileId) {
           throw new Error("Google Drive did not return a thumbnail file ID.");
         }
 
         await makePublic(thumbnailFileId);
-
         thumbnailDriveUrl =
           `https://drive.google.com/file/d/${thumbnailFileId}/view`;
       }
@@ -627,55 +462,35 @@ app.post(
 
       const baseUrl = `${protocol}://${req.get("host")}`;
 
-      if (thumbnailFileId) {
-        thumbnailPreviewUrl =
-          `${baseUrl}/thumbnail/${encodeURIComponent(thumbnailFileId)}`;
-      }
+      const thumbnailPreviewUrl = thumbnailFileId
+        ? `${baseUrl}/thumbnail/${encodeURIComponent(thumbnailFileId)}`
+        : null;
 
       res.json({
         success: true,
+        uploadId,
         fileId,
-        name: videoResult.data.name,
-        mimeType: videoResult.data.mimeType,
-        size: videoResult.data.size || videoFile.size,
+        name: videoMeta.name || videoName,
+        mimeType: videoMeta.mimeType ||
+          videoFile.mimetype ||
+          "application/octet-stream",
+        size: videoMeta.size || videoFile.size,
         driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
         previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
         streamUrl: `${baseUrl}/stream/${fileId}`,
-        playbackQuality: lowQualityFileId ? "240p" : "original",
-        lowQualityFileId,
+        playbackQuality: "original",
+        lowQualityFileId: null,
         thumbnailFileId,
         thumbnailDriveUrl,
         thumbnailPreviewUrl
       });
 
-      console.log("Upload complete:", fileId);
+      console.log("Upload complete:", fileId, "uploadId:", uploadId);
     } catch (error) {
-      console.error("UPLOAD ERROR:", error);
+      console.error("UPLOAD ERROR:", error.message || error);
 
       cleanup(localVideo);
       cleanup(localThumbnail);
-      cleanup(localLowQuality);
-
-      const d = drive;
-
-      if (d) {
-        for (const id of [
-          createdThumbnailId,
-          lowQualityFileId,
-          createdVideoId
-        ]) {
-          if (!id) continue;
-
-          try {
-            await d.files.delete({ fileId: id });
-          } catch (cleanupError) {
-            console.error(
-              "Drive rollback cleanup failed:",
-              cleanupError.message
-            );
-          }
-        }
-      }
 
       if (!res.headersSent && !res.destroyed) {
         res.status(500).json({
@@ -683,6 +498,9 @@ app.post(
           error: error.message || "Upload failed."
         });
       }
+    } finally {
+      req.uploadHandlerDone = true;
+      req.releaseUploadGate?.();
     }
   }
 );
@@ -866,30 +684,12 @@ app.get("/stream/:fileId", async (req, res) => {
 
     const d = await getDrive();
 
-    let meta = await d.files.get({
+    const meta = await d.files.get({
       fileId,
-      fields: "id,name,mimeType,size,appProperties"
+      fields: "id,name,mimeType,size"
     });
 
-    let playbackFileId = meta.data.appProperties?.thovid240pId || fileId;
-
-    if (playbackFileId !== fileId) {
-      try {
-        meta = await d.files.get({
-          fileId: playbackFileId,
-          fields: "id,name,mimeType,size"
-        });
-      } catch (error) {
-        console.error("240p copy unavailable; using original:", error.message);
-        playbackFileId = fileId;
-
-        meta = await d.files.get({
-          fileId,
-          fields: "id,name,mimeType,size"
-        });
-      }
-    }
-
+    const playbackFileId = fileId;
     const size = Number(meta.data.size || 0);
 
     if (!Number.isSafeInteger(size) || size <= 0) {
@@ -984,7 +784,6 @@ app.get("/stream/:fileId", async (req, res) => {
     }
 
     res.status(status).set(headers);
-
     await pipelineAsync(upstream, res);
   } catch (error) {
     if (upstream && !upstream.destroyed) upstream.destroy();
@@ -1012,6 +811,11 @@ app.get("/stream/:fileId", async (req, res) => {
 
 app.use((err, req, res, next) => {
   console.error("SERVER ERROR:", err.message);
+
+  if (req.releaseUploadGate) {
+    req.uploadHandlerDone = true;
+    req.releaseUploadGate();
+  }
 
   if (err instanceof multer.MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
@@ -1045,5 +849,6 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("Thumbnail endpoint: /thumbnail/:fileId");
   console.log("Stream endpoint: /stream/:fileId");
   console.log("Maximum upload size: 1 GB");
-  console.log("FFmpeg:", ffmpegPath ? "available" : "NOT FOUND");
+  console.log("Playback quality: original file; video transcoding disabled");
 });
+
