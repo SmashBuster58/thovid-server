@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
@@ -9,9 +8,28 @@ const { pipeline } = require("stream");
 const { promisify } = require("util");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
+const http = require("http");
+const WebSocket = require("ws");
+const firebaseAdmin = require("firebase-admin");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+let firebaseAdminReady = false;
+try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON && process.env.FIREBASE_DATABASE_URL) {
+        const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+        firebaseAdmin.initializeApp({
+            credential: firebaseAdmin.credential.cert(serviceAccount),
+            databaseURL: process.env.FIREBASE_DATABASE_URL
+        });
+        firebaseAdminReady = true;
+    } else {
+        console.warn("Live streaming disabled: Firebase Admin environment variables are missing.");
+    }
+} catch (error) {
+    console.error("Firebase Admin initialization failed:", error.message);
+}
 
 const ROOT = __dirname;
 const UPLOAD_DIR = path.join(ROOT, "upload");
@@ -35,21 +53,18 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
-app.use(cors({
-    origin: true,
+// CORS: supports localhost, hosted HTTPS pages, and local files (Origin: null).
+// This API uses bearer tokens, not cookies, so wildcard origin is valid.
+const liveCors = cors({
+    origin: "*",
     methods: ["GET", "HEAD", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: [
-        "Content-Type",
-        "Range",
-        "Authorization"
-    ],
-    exposedHeaders: [
-        "Content-Length",
-        "Content-Range",
-        "Accept-Ranges",
-        "Content-Type"
-    ]
-}));
+    allowedHeaders: ["Content-Type", "Range", "Authorization"],
+    exposedHeaders: ["Content-Length", "Content-Range", "Accept-Ranges", "Content-Type"],
+    optionsSuccessStatus: 204,
+    maxAge: 86400
+});
+app.use(liveCors);
+app.options(/.*/, liveCors);
 
 app.use(express.json({ limit: "1mb" }));
 
@@ -340,12 +355,11 @@ async function createOrFindVideoFolder(videoName, uploadId) {
                 thovidUploadId: uploadId
             }
         },
-        fields: "id,name"
+        fields: "id"
     });
 
     return folder.data.id;
 }
-
 async function findExistingUpload(uploadId) {
     const matches = await findByAppProperty(
         "thovidUploadId",
@@ -403,7 +417,9 @@ app.get("/health", (req, res) => {
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
-        playbackQuality: "original"
+        playbackQuality: "original",
+        liveStreamingEnabled: firebaseAdminReady,
+        cors: "enabled"
     });
 });
 
@@ -751,7 +767,6 @@ app.delete("/delete/:fileId", async (req, res) => {
         });
     }
 });
-
 app.get(
     ["/thumbnail/:fileId", "/thumbnail/:fileId/"],
     async (req, res) => {
@@ -950,6 +965,238 @@ app.get("/stream/:fileId", async (req, res) => {
     }
 });
 
+
+// -------------------- THOVID WEBRTC LIVE STREAMING --------------------
+// This server handles WebRTC signaling only. Media travels directly between
+// the creator and viewers. Free Render is not a guaranteed always-on media host.
+const liveRooms = new Map();
+const MAX_LIVE_VIEWERS = 4;
+const LIVE_WS_PATH = "/live-signal";
+
+function validLiveId(id) {
+    return /^[a-f0-9]{32}$/.test(String(id || ""));
+}
+
+async function getBearerUser(req) {
+    if (!firebaseAdminReady) throw new Error("Firebase Admin is not configured.");
+    const header = String(req.headers.authorization || "");
+    const match = /^Bearer\s+(.+)$/i.exec(header);
+    if (!match) throw new Error("Sign in is required.");
+    return firebaseAdmin.auth().verifyIdToken(match[1]);
+}
+
+app.get("/live/config", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({
+        enabled: firebaseAdminReady,
+        signalingPath: LIVE_WS_PATH,
+        maxViewers: MAX_LIVE_VIEWERS,
+        transport: "WebRTC peer-to-peer",
+        message: firebaseAdminReady
+            ? "WebRTC signaling is configured. A public STUN/TURN configuration may still be needed for some networks."
+            : "Configure Firebase Admin environment variables in Render."
+    });
+});
+
+app.post("/live/create", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        const channelId = String(req.body?.channelId || "").slice(0, 150);
+        if (!channelId) return res.status(400).json({ success:false, error:"A channel is required." });
+        const channelSnap = await firebaseAdmin.database().ref("channels").child(channelId).get();
+        if (!channelSnap.exists() || (channelSnap.val()?.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com")) {
+            return res.status(403).json({ success:false, error:"You can only start a livestream from your own channel." });
+        }
+
+        const streamId = crypto.randomBytes(16).toString("hex");
+        const session = {
+            streamId,
+            ownerId: user.uid,
+            ownerEmail: user.email || "",
+            channelId,
+            title: String(req.body?.title || "Live stream").slice(0, 100),
+            status: "waiting",
+            createdAt: Date.now(),
+            viewerCount: 0
+        };
+        await firebaseAdmin.database().ref("liveStreams").child(streamId).set(session);
+        liveRooms.set(streamId, { publisher:null, viewers:new Map(), ownerId:user.uid });
+        res.set("Cache-Control", "no-store");
+        res.json({ success:true, streamId, viewerUrl: String(req.headers.origin || "") + "?live=" + streamId, maxViewers:MAX_LIVE_VIEWERS });
+    } catch (error) {
+        res.status(401).json({ success:false, error:error.message || "Could not create live stream." });
+    }
+});
+
+app.get("/live/status/:streamId", async (req, res) => {
+    try {
+        const streamId = String(req.params.streamId || "");
+        if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
+        const snap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
+        if (!snap.exists()) return res.status(404).json({success:false,error:"Live stream not found."});
+        const value = snap.val();
+        res.set("Cache-Control", "no-store");
+        res.json({success:true, streamId, title:value.title || "Live stream", status:value.status, channelId:value.channelId, viewerCount:Number(value.viewerCount || 0)});
+    } catch (error) {
+        res.status(500).json({success:false,error:"Could not read live stream status."});
+    }
+});
+
+app.post("/live/end/:streamId", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        const streamId = String(req.params.streamId || "");
+        if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
+        const ref = firebaseAdmin.database().ref("liveStreams").child(streamId);
+        const snap = await ref.get();
+        if (!snap.exists()) return res.status(404).json({success:false,error:"Live stream not found."});
+        if (snap.val().ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"You cannot end this stream."});
+        }
+        await ref.update({status:"ended",endedAt:Date.now(),viewerCount:0});
+        const room = liveRooms.get(streamId);
+        if (room) {
+            for (const peer of room.viewers.values()) {
+                try { peer.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
+                try { peer.ws.close(); } catch {}
+            }
+            if (room.publisher) {
+                try { room.publisher.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
+                try { room.publisher.ws.close(); } catch {}
+            }
+            liveRooms.delete(streamId);
+        }
+        res.json({success:true});
+    } catch (error) {
+        res.status(401).json({success:false,error:error.message || "Could not end stream."});
+    }
+});
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
+
+server.on("upgrade", (request, socket, head) => {
+    let pathname = "";
+    try { pathname = new URL(request.url, "http://localhost").pathname; } catch {}
+    if (pathname !== LIVE_WS_PATH) {
+        socket.destroy();
+        return;
+    }
+    wss.handleUpgrade(request, socket, head, ws => wss.emit("connection", ws, request));
+});
+
+function wsSend(ws, value) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value));
+}
+
+async function updateLiveViewerCount(streamId, room) {
+    const count = room.viewers.size;
+    try {
+        await firebaseAdmin.database().ref("liveStreams").child(streamId).update({viewerCount:count});
+    } catch (error) {
+        console.warn("Could not update live viewer count:", error.message);
+    }
+}
+
+wss.on("connection", ws => {
+    let client = null;
+    let authTimer = setTimeout(() => {
+        wsSend(ws,{type:"error",message:"Authentication timed out."});
+        ws.close();
+    }, 10000);
+
+    ws.on("message", async raw => {
+        let message;
+        try { message = JSON.parse(raw.toString()); } catch { return wsSend(ws,{type:"error",message:"Invalid message."}); }
+
+        if (!client) {
+            if (message.type !== "auth" || !message.token || !validLiveId(message.streamId) ||
+                !["publisher","viewer"].includes(message.role)) {
+                wsSend(ws,{type:"error",message:"Invalid live connection request."});
+                ws.close();
+                return;
+            }
+            try {
+                const decoded = await firebaseAdmin.auth().verifyIdToken(String(message.token));
+                const snap = await firebaseAdmin.database().ref("liveStreams").child(message.streamId).get();
+                if (!snap.exists()) throw new Error("Live stream does not exist.");
+                const session = snap.val();
+                const room = liveRooms.get(message.streamId) || {publisher:null,viewers:new Map(),ownerId:session.ownerId};
+                liveRooms.set(message.streamId,room);
+
+                if (message.role === "publisher") {
+                    if (session.ownerId !== decoded.uid && decoded.email !== "thomaxthan4@gmail.com") throw new Error("Only the stream owner can publish.");
+                    if (room.publisher && room.publisher.ws.readyState === WebSocket.OPEN) throw new Error("A creator is already connected.");
+                    client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"publisher",streamId:message.streamId,ws};
+                    room.publisher = client;
+                    await firebaseAdmin.database().ref("liveStreams").child(message.streamId).update({status:"live",startedAt:Date.now()});
+                    wsSend(ws,{type:"ready",clientId:client.id,role:"publisher"});
+                } else {
+                    if (session.status !== "live" || !room.publisher || room.publisher.ws.readyState !== WebSocket.OPEN) throw new Error("This stream is not live right now.");
+                    if (room.viewers.size >= MAX_LIVE_VIEWERS) throw new Error("This stream has reached its viewer limit.");
+                    client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"viewer",streamId:message.streamId,ws};
+                    room.viewers.set(client.id,client);
+                    wsSend(ws,{type:"ready",clientId:client.id,role:"viewer"});
+                    wsSend(room.publisher.ws,{type:"viewer-joined",clientId:client.id});
+                    await updateLiveViewerCount(message.streamId,room);
+                }
+                clearTimeout(authTimer);
+            } catch (error) {
+                wsSend(ws,{type:"error",message:error.message || "Could not join stream."});
+                ws.close();
+            }
+            return;
+        }
+
+        const room = liveRooms.get(client.streamId);
+        if (!room) return wsSend(ws,{type:"error",message:"The stream has ended."});
+
+        if (message.type === "request-offer" && client.role === "viewer") {
+            if (room.publisher) wsSend(room.publisher.ws,{type:"viewer-joined",clientId:client.id});
+            return;
+        }
+
+        if (message.type === "signal" && typeof message.to === "string") {
+            const target = client.role === "publisher"
+                ? room.viewers.get(message.to)
+                : room.publisher;
+            if (!target || (client.role === "viewer" && message.to !== target.id)) return;
+            if (!message.data || !["offer","answer","ice"].includes(message.data.type)) return;
+            wsSend(target.ws,{type:"signal",from:client.id,data:message.data});
+            return;
+        }
+
+        if (message.type === "publisher-ended" && client.role === "publisher") {
+            try { await firebaseAdmin.database().ref("liveStreams").child(client.streamId).update({status:"ended",endedAt:Date.now(),viewerCount:0}); } catch {}
+            for (const viewer of room.viewers.values()) {
+                wsSend(viewer.ws,{type:"stream-ended"});
+                try { viewer.ws.close(); } catch {}
+            }
+            liveRooms.delete(client.streamId);
+        }
+    });
+
+    ws.on("close", async () => {
+        clearTimeout(authTimer);
+        if (!client) return;
+        const room = liveRooms.get(client.streamId);
+        if (!room) return;
+        if (client.role === "publisher" && room.publisher?.id === client.id) {
+            room.publisher = null;
+            try { await firebaseAdmin.database().ref("liveStreams").child(client.streamId).update({status:"ended",endedAt:Date.now(),viewerCount:0}); } catch {}
+            for (const viewer of room.viewers.values()) {
+                wsSend(viewer.ws,{type:"stream-ended"});
+                try { viewer.ws.close(); } catch {}
+            }
+            liveRooms.delete(client.streamId);
+        } else {
+            room.viewers.delete(client.id);
+            await updateLiveViewerCount(client.streamId,room);
+            if (!room.publisher && room.viewers.size === 0) liveRooms.delete(client.streamId);
+        }
+    });
+});
+
+
 app.use((err, req, res, next) => {
     console.error("SERVER ERROR:", err.message);
 
@@ -977,14 +1224,10 @@ app.use((err, req, res, next) => {
     }
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-    console.log("ThoVid Google Drive Server started.");
+server.listen(PORT, "0.0.0.0", () => {
+    console.log("ThoVid server started.");
     console.log("Port:", PORT);
     console.log("Health endpoint: /health");
-    console.log("Auth endpoint: /auth/status");
-    console.log("Upload endpoint: /upload");
-    console.log("Delete endpoint: /delete/:fileId");
-    console.log("Thumbnail endpoint: /thumbnail/:fileId");
-    console.log("Stream endpoint: /stream/:fileId");
-    console.log("Maximum upload size: 1 GB");
+    console.log("WebRTC signaling: /live-signal");
+    console.log("Maximum live viewers per stream:", MAX_LIVE_VIEWERS);
 });
