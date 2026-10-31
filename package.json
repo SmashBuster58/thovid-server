@@ -1,22 +1,26 @@
+
 {
-  "name": "thovidserver",
+  "name": "thovid-server",
   "version": "1.0.0",
-  "description": "ThoVid video upload and streaming server",
+  "private": true,
+  "description": "ThoVid video upload API and WebRTC livestream server",
   "main": "server.js",
+  "type": "commonjs",
   "scripts": {
     "start": "node server.js",
     "check": "node --check server.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
     "@google-cloud/local-auth": "^3.0.1",
-    "cors": "^2.8.6",
-    "express": "^5.2.1",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
     "ffmpeg-static": "^5.2.0",
-    "googleapis": "^178.0.0",
-    "multer": "^2.3.0"
+    "firebase-admin": "^13.0.2",
+    "googleapis": "^144.0.0",
+    "multer": "^1.4.5-lts.1",
+    "ws": "^8.18.0"
   }
 }
