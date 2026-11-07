@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
@@ -10,8 +9,6 @@ const { promisify } = require("util");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
 const http = require("http");
-const { spawn } = require("child_process");
-const ffmpegPath = require("ffmpeg-static");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
@@ -19,32 +16,19 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 let firebaseAdminReady = false;
-
 try {
-    if (
-        process.env.FIREBASE_SERVICE_ACCOUNT_JSON &&
-        process.env.FIREBASE_DATABASE_URL
-    ) {
-        const serviceAccount = JSON.parse(
-            process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-        );
-
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON && process.env.FIREBASE_DATABASE_URL) {
+        const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
         firebaseAdmin.initializeApp({
             credential: firebaseAdmin.credential.cert(serviceAccount),
             databaseURL: process.env.FIREBASE_DATABASE_URL
         });
-
         firebaseAdminReady = true;
     } else {
-        console.warn(
-            "Live streaming disabled: Firebase Admin environment variables are missing."
-        );
+        console.warn("Live streaming disabled: Firebase Admin environment variables are missing.");
     }
 } catch (error) {
-    console.error(
-        "Firebase Admin initialization failed:",
-        error.message
-    );
+    console.error("Firebase Admin initialization failed:", error.message);
 }
 
 const ROOT = __dirname;
@@ -58,7 +42,6 @@ const SCOPES = [
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS = 1;
-const FFMPEG_TIMEOUT_MS = 45 * 60 * 1000;
 
 const pipelineAsync = promisify(pipeline);
 
@@ -70,24 +53,16 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
+// CORS: supports localhost, hosted HTTPS pages, and local files (Origin: null).
+// This API uses bearer tokens, not cookies, so wildcard origin is valid.
 const liveCors = cors({
     origin: "*",
     methods: ["GET", "HEAD", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: [
-        "Content-Type",
-        "Range",
-        "Authorization"
-    ],
-    exposedHeaders: [
-        "Content-Length",
-        "Content-Range",
-        "Accept-Ranges",
-        "Content-Type"
-    ],
+    allowedHeaders: ["Content-Type", "Range", "Authorization"],
+    exposedHeaders: ["Content-Length", "Content-Range", "Accept-Ranges", "Content-Type"],
     optionsSuccessStatus: 204,
     maxAge: 86400
 });
-
 app.use(liveCors);
 app.options(/.*/, liveCors);
 
@@ -134,144 +109,6 @@ function cleanup(file) {
     } catch (error) {
         console.error("Cleanup error:", error.message);
     }
-}
-
-// Convert uploads into broadly compatible MP4 files.
-// H.264 Baseline + AAC is chosen for wider browser compatibility.
-function transcodeToBrowserMp4(inputPath, outputPath) {
-    return new Promise((resolve, reject) => {
-        if (!ffmpegPath) {
-            return reject(
-                new Error(
-                    "FFmpeg is unavailable. Install ffmpeg-static and redeploy."
-                )
-            );
-        }
-
-        const args = [
-            "-hide_banner",
-            "-loglevel", "error",
-            "-nostdin",
-            "-y",
-
-            "-i", inputPath,
-
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-
-            "-sn",
-            "-dn",
-
-            "-vf",
-            "fps=30,scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "22",
-
-            "-pix_fmt", "yuv420p",
-            "-profile:v", "baseline",
-            "-level:v", "3.1",
-
-            "-bf", "0",
-            "-refs", "1",
-
-            "-g", "60",
-            "-keyint_min", "60",
-            "-sc_threshold", "0",
-
-            "-tag:v", "avc1",
-
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-ar", "48000",
-            "-ac", "2",
-
-            "-max_muxing_queue_size", "1024",
-            "-movflags", "+faststart",
-            "-f", "mp4",
-
-            outputPath
-        ];
-
-        let stderr = "";
-        let settled = false;
-
-        const child = spawn(ffmpegPath, args, {
-            windowsHide: true,
-            stdio: ["ignore", "ignore", "pipe"]
-        });
-
-        const timeout = setTimeout(() => {
-            try {
-                child.kill("SIGKILL");
-            } catch {}
-
-            finish(
-                new Error(
-                    "Video conversion timed out. Try a shorter or smaller video."
-                )
-            );
-        }, FFMPEG_TIMEOUT_MS);
-
-        function finish(error) {
-            if (settled) return;
-
-            settled = true;
-            clearTimeout(timeout);
-
-            if (error) {
-                cleanup(outputPath);
-                return reject(error);
-            }
-
-            try {
-                const stat = fs.statSync(outputPath);
-
-                if (!stat.isFile() || stat.size < 1024) {
-                    throw new Error(
-                        "FFmpeg created an empty or invalid MP4 file."
-                    );
-                }
-
-                resolve({
-                    path: outputPath,
-                    size: stat.size
-                });
-            } catch (checkError) {
-                cleanup(outputPath);
-                reject(checkError);
-            }
-        }
-
-        child.stderr.on("data", chunk => {
-            stderr = (
-                stderr + chunk.toString()
-            ).slice(-6000);
-        });
-
-        child.on("error", error => {
-            finish(
-                new Error(
-                    "Could not start FFmpeg: " + error.message
-                )
-            );
-        });
-
-        child.on("close", code => {
-            if (code === 0) {
-                finish(null);
-            } else {
-                finish(
-                    new Error(
-                        "Video conversion failed. " +
-                        (stderr.trim() ||
-                            "FFmpeg exit code: " + code)
-                    )
-                );
-            }
-        });
-    });
 }
 
 function statusOf(error) {
@@ -334,11 +171,8 @@ async function getAuth() {
             fs.readFileSync(CREDENTIALS_PATH, "utf8")
         );
 
-        const config =
-            credentials.installed ||
-            credentials.web;
+        const config = credentials.installed || credentials.web;
 
-        // FIXED: The original code was missing this if statement.
         if (!config) {
             throw new Error(
                 "credentials.json has no installed or web OAuth configuration."
@@ -360,8 +194,7 @@ async function getAuth() {
                     const client = new google.auth.OAuth2(
                         config.client_id,
                         config.client_secret,
-                        config.redirect_uris?.[0] ||
-                            "http://localhost"
+                        config.redirect_uris?.[0] || "http://localhost"
                     );
 
                     client.setCredentials(tokens);
@@ -508,9 +341,7 @@ async function createOrFindVideoFolder(videoName, uploadId) {
         "application/vnd.google-apps.folder"
     );
 
-    if (existing.length) {
-        return existing[0].id;
-    }
+    if (existing.length) return existing[0].id;
 
     const d = await getDrive();
     const parentFolderId = await getUploadFolder();
@@ -529,7 +360,6 @@ async function createOrFindVideoFolder(videoName, uploadId) {
 
     return folder.data.id;
 }
-
 async function findExistingUpload(uploadId) {
     const matches = await findByAppProperty(
         "thovidUploadId",
@@ -537,9 +367,7 @@ async function findExistingUpload(uploadId) {
     );
 
     return matches.find(
-        file =>
-            file.mimeType !==
-            "application/vnd.google-apps.folder"
+        file => file.mimeType !== "application/vnd.google-apps.folder"
     ) || null;
 }
 
@@ -550,9 +378,7 @@ async function findExistingThumbnail(uploadId) {
     );
 
     return matches.find(
-        file =>
-            file.mimeType !==
-            "application/vnd.google-apps.folder"
+        file => file.mimeType !== "application/vnd.google-apps.folder"
     ) || null;
 }
 
@@ -591,9 +417,7 @@ app.get("/health", (req, res) => {
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
-        playbackQuality: "720p",
-        playbackFormat: "MP4/H.264 Baseline/AAC",
-        ffmpegAvailable: !!ffmpegPath,
+        playbackQuality: "original",
         liveStreamingEnabled: firebaseAdminReady,
         cors: "enabled"
     });
@@ -624,7 +448,6 @@ app.post(
     ]),
     async (req, res) => {
         let localVideo = null;
-        let convertedVideo = null;
         let localThumbnail = null;
 
         try {
@@ -655,57 +478,28 @@ app.post(
             if (videoMeta) {
                 fileId = videoMeta.id;
                 folderId = videoMeta.parents?.[0] || null;
-
-                // Existing uploads are reused. They are not converted again.
-                console.log(
-                    "Reusing existing upload:",
-                    fileId
-                );
             } else {
-                convertedVideo = path.join(
-                    UPLOAD_DIR,
-                    `${Date.now()}-${crypto.randomBytes(8).toString("hex")}-browser.mp4`
-                );
-
-                console.log(
-                    "Converting upload to compatible MP4..."
-                );
-
-                const converted = await transcodeToBrowserMp4(
-                    localVideo,
-                    convertedVideo
-                );
-
                 folderId = await createOrFindVideoFolder(
                     videoName,
                     uploadId
                 );
 
-                const storedVideoName =
-                    path.parse(videoName).name.slice(0, 220) +
-                    ".mp4";
-
                 const result = await d.files.create({
                     requestBody: {
-                        name: storedVideoName,
+                        name: videoName,
                         parents: [folderId],
-                        description:
-                            "ThoVid browser-compatible MP4 (H.264 Baseline/AAC)",
+                        description: "ThoVid video",
                         appProperties: {
-                            thovidUploadId: uploadId,
-                            thovidVideoCodec: "h264",
-                            thovidAudioCodec: "aac",
-                            thovidContainer: "mp4"
+                            thovidUploadId: uploadId
                         }
                     },
-
                     media: {
-                        mimeType: "video/mp4",
-                        body: fs.createReadStream(converted.path)
+                        mimeType:
+                            videoFile.mimetype ||
+                            "application/octet-stream",
+                        body: fs.createReadStream(localVideo)
                     },
-
-                    fields:
-                        "id,name,mimeType,size,parents,appProperties"
+                    fields: "id,name,mimeType,size,parents,appProperties"
                 });
 
                 videoMeta = result.data;
@@ -718,20 +512,10 @@ app.post(
                 }
 
                 await makePublic(fileId);
-
-                console.log(
-                    "Converted video uploaded:",
-                    fileId,
-                    "Size:",
-                    converted.size
-                );
             }
 
-            let thumbnailMeta =
-                await findExistingThumbnail(uploadId);
-
-            let thumbnailFileId =
-                thumbnailMeta?.id || null;
+            let thumbnailMeta = await findExistingThumbnail(uploadId);
+            let thumbnailFileId = thumbnailMeta?.id || null;
 
             if (
                 !thumbnailFileId &&
@@ -745,25 +529,18 @@ app.post(
                             req.body.thumbnailName ||
                             thumbnailFile.originalname
                         ).slice(0, 240),
-
                         parents: [folderId],
-
                         description: "ThoVid video thumbnail",
-
                         appProperties: {
                             thovidThumbnailFor: uploadId
                         }
                     },
-
                     media: {
                         mimeType:
                             thumbnailFile.mimetype || "image/jpeg",
-
                         body: fs.createReadStream(localThumbnail)
                     },
-
-                    fields:
-                        "id,name,mimeType,size,appProperties"
+                    fields: "id,name,mimeType,size,appProperties"
                 });
 
                 thumbnailMeta = result.data;
@@ -781,19 +558,14 @@ app.post(
             cleanup(localVideo);
             localVideo = null;
 
-            cleanup(convertedVideo);
-            convertedVideo = null;
-
             cleanup(localThumbnail);
             localThumbnail = null;
 
             const protocol = String(
-                req.headers["x-forwarded-proto"] ||
-                req.protocol
+                req.headers["x-forwarded-proto"] || req.protocol
             ).split(",")[0].trim();
 
-            const baseUrl =
-                `${protocol}://${req.get("host")}`;
+            const baseUrl = `${protocol}://${req.get("host")}`;
 
             const thumbnailDriveUrl = thumbnailFileId
                 ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
@@ -805,33 +577,21 @@ app.post(
                 success: true,
                 uploadId,
                 fileId,
-
                 name: videoMeta.name || videoName,
-
-                mimeType: "video/mp4",
+                mimeType:
+                    videoMeta.mimeType ||
+                    videoFile.mimetype ||
+                    "application/octet-stream",
                 size: videoMeta.size || videoFile.size,
-
-                videoCodec: "h264",
-                audioCodec: "aac",
-                container: "mp4",
-
                 driveUrl:
                     `https://drive.google.com/file/d/${fileId}/view`,
-
                 previewUrl:
                     `https://drive.google.com/file/d/${fileId}/preview`,
-
-                streamUrl:
-                    `${baseUrl}/stream/${fileId}`,
-
-                playbackQuality: "720p",
-                playbackFormat: "MP4",
-
+                streamUrl: `${baseUrl}/stream/${fileId}`,
+                playbackQuality: "original",
                 lowQualityFileId: null,
-
                 thumbnailFileId,
                 thumbnailDriveUrl,
-
                 thumbnailPreviewUrl: thumbnailFileId
                     ? `${baseUrl}/thumbnail/${thumbnailFileId}`
                     : null
@@ -845,7 +605,6 @@ app.post(
             );
 
             cleanup(localVideo);
-            cleanup(convertedVideo);
             cleanup(localThumbnail);
 
             if (!res.headersSent && !res.destroyed) {
@@ -862,10 +621,7 @@ app.post(
 
 app.delete("/delete/:fileId", async (req, res) => {
     try {
-        const fileId = String(
-            req.params.fileId || ""
-        ).trim();
-
+        const fileId = String(req.params.fileId || "").trim();
         const thumbnailFileId = String(
             req.query.thumbnailFileId || ""
         ).trim();
@@ -877,10 +633,7 @@ app.delete("/delete/:fileId", async (req, res) => {
             });
         }
 
-        if (
-            thumbnailFileId &&
-            !validFileId(thumbnailFileId)
-        ) {
+        if (thumbnailFileId && !validFileId(thumbnailFileId)) {
             return res.status(400).json({
                 success: false,
                 error: "Invalid Google Drive thumbnail file ID."
@@ -902,9 +655,7 @@ app.delete("/delete/:fileId", async (req, res) => {
                 fields: "id,name,parents,appProperties"
             });
 
-            parentFolderId =
-                meta.data.parents?.[0] || null;
-
+            parentFolderId = meta.data.parents?.[0] || null;
             linkedLowQualityId =
                 meta.data.appProperties?.thovid240pId || null;
         } catch (error) {
@@ -938,8 +689,7 @@ app.delete("/delete/:fileId", async (req, res) => {
             } else if (statusOf(error) === 403) {
                 return res.status(403).json({
                     success: false,
-                    error:
-                        "Google Drive denied permission to delete this video."
+                    error: "Google Drive denied permission to delete this video."
                 });
             } else {
                 throw error;
@@ -962,8 +712,7 @@ app.delete("/delete/:fileId", async (req, res) => {
                         success: false,
                         videoDeleted,
                         thumbnailDeleted: false,
-                        error:
-                            "Video deleted, but Google Drive denied thumbnail deletion."
+                        error: "Video deleted, but Google Drive denied thumbnail deletion."
                     });
                 } else {
                     throw error;
@@ -974,8 +723,7 @@ app.delete("/delete/:fileId", async (req, res) => {
         if (parentFolderId) {
             try {
                 const children = await d.files.list({
-                    q:
-                        `'${parentFolderId}' in parents and trashed=false`,
+                    q: `'${parentFolderId}' in parents and trashed=false`,
                     spaces: "drive",
                     fields: "files(id,name)",
                     pageSize: 100
@@ -1002,46 +750,33 @@ app.delete("/delete/:fileId", async (req, res) => {
             success: true,
             deleted: true,
             videoDeleted,
-
             thumbnailDeleted: thumbnailFileId
                 ? thumbnailDeleted
                 : false,
-
             thumbnailAlreadyDeleted,
             folderDeleted,
-
             fileId,
             thumbnailFileId: thumbnailFileId || null
         });
     } catch (error) {
-        console.error(
-            "DRIVE DELETE ERROR:",
-            error.message
-        );
+        console.error("DRIVE DELETE ERROR:", error.message);
 
         res.status(500).json({
             success: false,
-            error:
-                error.message ||
-                "Could not delete Google Drive files."
+            error: error.message || "Could not delete Google Drive files."
         });
     }
 });
-
 app.get(
     ["/thumbnail/:fileId", "/thumbnail/:fileId/"],
     async (req, res) => {
         let upstream = null;
 
         try {
-            const fileId = String(
-                req.params.fileId || ""
-            ).trim();
+            const fileId = String(req.params.fileId || "").trim();
 
             if (!validFileId(fileId)) {
-                return res.status(400).send(
-                    "Invalid thumbnail file ID."
-                );
+                return res.status(400).send("Invalid thumbnail file ID.");
             }
 
             const d = await getDrive();
@@ -1050,16 +785,6 @@ app.get(
                 fileId,
                 fields: "id,mimeType"
             });
-
-            if (req.method === "HEAD") {
-                return res.status(200).set({
-                    "Content-Type":
-                        meta.data.mimeType || "image/jpeg",
-                    "Cache-Control":
-                        "public, max-age=604800",
-                    "X-Content-Type-Options": "nosniff"
-                }).end();
-            }
 
             const result = await d.files.get(
                 { fileId, alt: "media" },
@@ -1074,12 +799,8 @@ app.get(
             }
 
             res.status(200).set({
-                "Content-Type":
-                    meta.data.mimeType || "image/jpeg",
-
-                "Cache-Control":
-                    "public, max-age=604800, stale-while-revalidate=86400",
-
+                "Content-Type": meta.data.mimeType || "image/jpeg",
+                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
                 "X-Content-Type-Options": "nosniff"
             });
 
@@ -1091,15 +812,11 @@ app.get(
 
             if (req.aborted || res.destroyed) return;
 
-            console.error(
-                "THUMBNAIL ERROR:",
-                error.message
-            );
+            console.error("THUMBNAIL ERROR:", error.message);
 
             if (!res.headersSent) {
-                res.status(
-                    statusOf(error) === 404 ? 404 : 502
-                ).send("Could not load thumbnail.");
+                res.status(statusOf(error) === 404 ? 404 : 502)
+                    .send("Could not load thumbnail.");
             } else {
                 res.destroy();
             }
@@ -1107,43 +824,11 @@ app.get(
     }
 );
 
-app.head(
-    ["/thumbnail/:fileId", "/thumbnail/:fileId/"],
-    async (req, res) => {
-        try {
-            const fileId = String(
-                req.params.fileId || ""
-            ).trim();
-
-            if (!validFileId(fileId)) {
-                return res.status(400).end();
-            }
-
-            const d = await getDrive();
-
-            const meta = await d.files.get({
-                fileId,
-                fields: "id,mimeType"
-            });
-
-            res.status(200).set({
-                "Content-Type":
-                    meta.data.mimeType || "image/jpeg",
-                "Cache-Control": "public, max-age=604800"
-            }).end();
-        } catch {
-            res.status(502).end();
-        }
-    }
-);
-
-async function handleVideoStream(req, res) {
+app.get("/stream/:fileId", async (req, res) => {
     let upstream = null;
 
     try {
-        const fileId = String(
-            req.params.fileId || ""
-        ).trim();
+        const fileId = String(req.params.fileId || "").trim();
 
         if (!validFileId(fileId)) {
             return res.status(400).send("Invalid file ID.");
@@ -1159,11 +844,10 @@ async function handleVideoStream(req, res) {
         const size = Number(meta.data.size || 0);
 
         if (!Number.isSafeInteger(size) || size <= 0) {
-            return res.status(404).send(
-                "Video size is unavailable."
-            );
+            return res.status(404).send("Video size is unavailable.");
         }
 
+        const mimeType = meta.data.mimeType || "video/mp4";
         const rangeHeader = req.headers.range;
 
         let start = 0;
@@ -1188,10 +872,7 @@ async function handleVideoStream(req, res) {
             if (!match[1]) {
                 const suffix = Number(match[2]);
 
-                if (
-                    !Number.isSafeInteger(suffix) ||
-                    suffix <= 0
-                ) {
+                if (!Number.isSafeInteger(suffix) || suffix <= 0) {
                     return res.status(416)
                         .set("Content-Range", `bytes */${size}`)
                         .end();
@@ -1200,10 +881,7 @@ async function handleVideoStream(req, res) {
                 start = Math.max(0, size - suffix);
             } else {
                 start = Number(match[1]);
-
-                end = match[2]
-                    ? Number(match[2])
-                    : size - 1;
+                end = match[2] ? Number(match[2]) : size - 1;
             }
 
             if (
@@ -1223,11 +901,10 @@ async function handleVideoStream(req, res) {
         }
 
         const headers = {
-            "Content-Type": "video/mp4",
+            "Content-Type": mimeType,
             "Content-Length": String(end - start + 1),
             "Accept-Ranges": "bytes",
-            "Cache-Control": "public, max-age=86400",
-            "Content-Disposition": "inline",
+            "Cache-Control": "public, max-age=3600",
             "X-Content-Type-Options": "nosniff"
         };
 
@@ -1236,24 +913,19 @@ async function handleVideoStream(req, res) {
                 `bytes ${start}-${end}/${size}`;
         }
 
-        // HEAD requests return metadata without downloading the video.
-        if (req.method === "HEAD") {
-            return res.status(status).set(headers).end();
+        const options = {
+            responseType: "stream"
+        };
+
+        if (rangeHeader) {
+            options.headers = {
+                Range: `bytes=${start}-${end}`
+            };
         }
 
         const result = await d.files.get(
-            {
-                fileId,
-                alt: "media"
-            },
-            {
-                responseType: "stream",
-                headers: rangeHeader
-                    ? {
-                        Range: `bytes=${start}-${end}`
-                    }
-                    : {}
-            }
+            { fileId, alt: "media" },
+            options
         );
 
         upstream = result.data;
@@ -1273,10 +945,7 @@ async function handleVideoStream(req, res) {
 
         if (req.aborted || res.destroyed) return;
 
-        console.error(
-            "STREAM ERROR:",
-            error.message
-        );
+        console.error("STREAM ERROR:", error.message);
 
         if (!res.headersSent) {
             const status = statusOf(error);
@@ -1286,30 +955,20 @@ async function handleVideoStream(req, res) {
                 status === 403 ? 403 :
                 502
             ).send(
-                status === 404
-                    ? "Video not found."
-                    : status === 403
-                        ? "Google Drive denied access to this video."
-                        : "Could not stream video from Google Drive."
+                status === 404 ? "Video not found." :
+                status === 403 ? "Google Drive denied access to this video." :
+                "Could not stream video from Google Drive."
             );
         } else {
             res.destroy();
         }
     }
-}
+});
 
-app.get(
-    ["/stream/:fileId", "/stream/:fileId/"],
-    handleVideoStream
-);
 
-app.head(
-    ["/stream/:fileId", "/stream/:fileId/"],
-    handleVideoStream
-);
-
-// LIVESTREAMING
-
+// -------------------- THOVID WEBRTC LIVE STREAMING --------------------
+// This server handles WebRTC signaling only. Media travels directly between
+// the creator and viewers. Free Render is not a guaranteed always-on media host.
 const liveRooms = new Map();
 const MAX_LIVE_VIEWERS = 4;
 const LIVE_WS_PATH = "/live-signal";
@@ -1319,34 +978,20 @@ function validLiveId(id) {
 }
 
 async function getBearerUser(req) {
-    if (!firebaseAdminReady) {
-        throw new Error(
-            "Firebase Admin is not configured."
-        );
-    }
-
-    const header = String(
-        req.headers.authorization || ""
-    );
-
+    if (!firebaseAdminReady) throw new Error("Firebase Admin is not configured.");
+    const header = String(req.headers.authorization || "");
     const match = /^Bearer\s+(.+)$/i.exec(header);
-
-    if (!match) {
-        throw new Error("Sign in is required.");
-    }
-
+    if (!match) throw new Error("Sign in is required.");
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
 
 app.get("/live/config", (req, res) => {
     res.set("Cache-Control", "no-store");
-
     res.json({
         enabled: firebaseAdminReady,
         signalingPath: LIVE_WS_PATH,
         maxViewers: MAX_LIVE_VIEWERS,
         transport: "WebRTC peer-to-peer",
-
         message: firebaseAdminReady
             ? "WebRTC signaling is configured. A public STUN/TURN configuration may still be needed for some networks."
             : "Configure Firebase Admin environment variables in Render."
@@ -1356,599 +1001,204 @@ app.get("/live/config", (req, res) => {
 app.post("/live/create", async (req, res) => {
     try {
         const user = await getBearerUser(req);
-
-        const channelId = String(
-            req.body?.channelId || ""
-        ).slice(0, 150);
-
-        if (!channelId) {
-            return res.status(400).json({
-                success: false,
-                error: "A channel is required."
-            });
-        }
-
-        const channelSnap = await firebaseAdmin
-            .database()
-            .ref("channels")
-            .child(channelId)
-            .get();
-
-        if (
-            !channelSnap.exists() ||
-            (
-                channelSnap.val()?.ownerId !== user.uid &&
-                user.email !== "thomaxthan4@gmail.com"
-            )
-        ) {
-            return res.status(403).json({
-                success: false,
-                error:
-                    "You can only start a livestream from your own channel."
-            });
+        const channelId = String(req.body?.channelId || "").slice(0, 150);
+        if (!channelId) return res.status(400).json({ success:false, error:"A channel is required." });
+        const channelSnap = await firebaseAdmin.database().ref("channels").child(channelId).get();
+        if (!channelSnap.exists() || (channelSnap.val()?.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com")) {
+            return res.status(403).json({ success:false, error:"You can only start a livestream from your own channel." });
         }
 
         const streamId = crypto.randomBytes(16).toString("hex");
-
         const session = {
             streamId,
             ownerId: user.uid,
             ownerEmail: user.email || "",
             channelId,
-
-            title: String(
-                req.body?.title || "Live stream"
-            ).slice(0, 100),
-
+            title: String(req.body?.title || "Live stream").slice(0, 100),
             status: "waiting",
             createdAt: Date.now(),
             viewerCount: 0
         };
-
-        await firebaseAdmin
-            .database()
-            .ref("liveStreams")
-            .child(streamId)
-            .set(session);
-
-        liveRooms.set(streamId, {
-            publisher: null,
-            viewers: new Map(),
-            ownerId: user.uid
-        });
-
+        await firebaseAdmin.database().ref("liveStreams").child(streamId).set(session);
+        liveRooms.set(streamId, { publisher:null, viewers:new Map(), ownerId:user.uid });
         res.set("Cache-Control", "no-store");
-
-        res.json({
-            success: true,
-            streamId,
-
-            viewerUrl:
-                String(req.headers.origin || "") +
-                "?live=" + streamId,
-
-            maxViewers: MAX_LIVE_VIEWERS
-        });
+        res.json({ success:true, streamId, viewerUrl: String(req.headers.origin || "") + "?live=" + streamId, maxViewers:MAX_LIVE_VIEWERS });
     } catch (error) {
-        res.status(401).json({
-            success: false,
-            error:
-                error.message ||
-                "Could not create live stream."
-        });
+        res.status(401).json({ success:false, error:error.message || "Could not create live stream." });
     }
 });
 
 app.get("/live/status/:streamId", async (req, res) => {
     try {
-        const streamId = String(
-            req.params.streamId || ""
-        );
-
-        if (!validLiveId(streamId)) {
-            return res.status(400).json({
-                success: false,
-                error: "Invalid stream ID."
-            });
-        }
-
-        const snap = await firebaseAdmin
-            .database()
-            .ref("liveStreams")
-            .child(streamId)
-            .get();
-
-        if (!snap.exists()) {
-            return res.status(404).json({
-                success: false,
-                error: "Live stream not found."
-            });
-        }
-
+        const streamId = String(req.params.streamId || "");
+        if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
+        const snap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
+        if (!snap.exists()) return res.status(404).json({success:false,error:"Live stream not found."});
         const value = snap.val();
-
         res.set("Cache-Control", "no-store");
-
-        res.json({
-            success: true,
-            streamId,
-            title: value.title || "Live stream",
-            status: value.status,
-            channelId: value.channelId,
-            viewerCount: Number(value.viewerCount || 0)
-        });
+        res.json({success:true, streamId, title:value.title || "Live stream", status:value.status, channelId:value.channelId, viewerCount:Number(value.viewerCount || 0)});
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            error: "Could not read live stream status."
-        });
+        res.status(500).json({success:false,error:"Could not read live stream status."});
     }
 });
 
 app.post("/live/end/:streamId", async (req, res) => {
     try {
         const user = await getBearerUser(req);
-
-        const streamId = String(
-            req.params.streamId || ""
-        );
-
-        if (!validLiveId(streamId)) {
-            return res.status(400).json({
-                success: false,
-                error: "Invalid stream ID."
-            });
-        }
-
-        const ref = firebaseAdmin
-            .database()
-            .ref("liveStreams")
-            .child(streamId);
-
+        const streamId = String(req.params.streamId || "");
+        if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
+        const ref = firebaseAdmin.database().ref("liveStreams").child(streamId);
         const snap = await ref.get();
-
-        if (!snap.exists()) {
-            return res.status(404).json({
-                success: false,
-                error: "Live stream not found."
-            });
+        if (!snap.exists()) return res.status(404).json({success:false,error:"Live stream not found."});
+        if (snap.val().ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"You cannot end this stream."});
         }
-
-        if (
-            snap.val().ownerId !== user.uid &&
-            user.email !== "thomaxthan4@gmail.com"
-        ) {
-            return res.status(403).json({
-                success: false,
-                error: "You cannot end this stream."
-            });
-        }
-
-        await ref.update({
-            status: "ended",
-            endedAt: Date.now(),
-            viewerCount: 0
-        });
-
+        await ref.update({status:"ended",endedAt:Date.now(),viewerCount:0});
         const room = liveRooms.get(streamId);
-
         if (room) {
             for (const peer of room.viewers.values()) {
-                wsSend(peer.ws, {
-                    type: "stream-ended"
-                });
-
-                try {
-                    peer.ws.close();
-                } catch {}
+                try { peer.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
+                try { peer.ws.close(); } catch {}
             }
-
             if (room.publisher) {
-                wsSend(room.publisher.ws, {
-                    type: "stream-ended"
-                });
-
-                try {
-                    room.publisher.ws.close();
-                } catch {}
+                try { room.publisher.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
+                try { room.publisher.ws.close(); } catch {}
             }
-
             liveRooms.delete(streamId);
         }
-
-        res.json({ success: true });
+        res.json({success:true});
     } catch (error) {
-        res.status(401).json({
-            success: false,
-            error:
-                error.message ||
-                "Could not end stream."
-        });
+        res.status(401).json({success:false,error:error.message || "Could not end stream."});
     }
 });
-
 const server = http.createServer(app);
-
-const wss = new WebSocket.Server({
-    noServer: true,
-    maxPayload: 1024 * 1024
-});
+const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
     let pathname = "";
-
-    try {
-        pathname = new URL(
-            request.url,
-            "http://localhost"
-        ).pathname;
-    } catch {}
-
+    try { pathname = new URL(request.url, "http://localhost").pathname; } catch {}
     if (pathname !== LIVE_WS_PATH) {
         socket.destroy();
         return;
     }
-
-    wss.handleUpgrade(
-        request,
-        socket,
-        head,
-        ws => wss.emit("connection", ws, request)
-    );
+    wss.handleUpgrade(request, socket, head, ws => wss.emit("connection", ws, request));
 });
 
 function wsSend(ws, value) {
-    if (
-        ws &&
-        ws.readyState === WebSocket.OPEN
-    ) {
-        ws.send(JSON.stringify(value));
-    }
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value));
 }
 
 async function updateLiveViewerCount(streamId, room) {
     const count = room.viewers.size;
-
     try {
-        await firebaseAdmin
-            .database()
-            .ref("liveStreams")
-            .child(streamId)
-            .update({
-                viewerCount: count
-            });
+        await firebaseAdmin.database().ref("liveStreams").child(streamId).update({viewerCount:count});
     } catch (error) {
-        console.warn(
-            "Could not update live viewer count:",
-            error.message
-        );
+        console.warn("Could not update live viewer count:", error.message);
     }
 }
 
 wss.on("connection", ws => {
     let client = null;
-
     let authTimer = setTimeout(() => {
-        wsSend(ws, {
-            type: "error",
-            message: "Authentication timed out."
-        });
-
+        wsSend(ws,{type:"error",message:"Authentication timed out."});
         ws.close();
     }, 10000);
 
     ws.on("message", async raw => {
         let message;
-
-        try {
-            message = JSON.parse(raw.toString());
-        } catch {
-            return wsSend(ws, {
-                type: "error",
-                message: "Invalid message."
-            });
-        }
+        try { message = JSON.parse(raw.toString()); } catch { return wsSend(ws,{type:"error",message:"Invalid message."}); }
 
         if (!client) {
-            if (
-                message.type !== "auth" ||
-                !message.token ||
-                !validLiveId(message.streamId) ||
-                !["publisher", "viewer"].includes(message.role)
-            ) {
-                wsSend(ws, {
-                    type: "error",
-                    message: "Invalid live connection request."
-                });
-
+            if (message.type !== "auth" || !message.token || !validLiveId(message.streamId) ||
+                !["publisher","viewer"].includes(message.role)) {
+                wsSend(ws,{type:"error",message:"Invalid live connection request."});
                 ws.close();
                 return;
             }
-
             try {
-                const decoded = await firebaseAdmin
-                    .auth()
-                    .verifyIdToken(String(message.token));
-
-                const snap = await firebaseAdmin
-                    .database()
-                    .ref("liveStreams")
-                    .child(message.streamId)
-                    .get();
-
-                if (!snap.exists()) {
-                    throw new Error(
-                        "Live stream does not exist."
-                    );
-                }
-
+                const decoded = await firebaseAdmin.auth().verifyIdToken(String(message.token));
+                const snap = await firebaseAdmin.database().ref("liveStreams").child(message.streamId).get();
+                if (!snap.exists()) throw new Error("Live stream does not exist.");
                 const session = snap.val();
-
-                const room = liveRooms.get(message.streamId) || {
-                    publisher: null,
-                    viewers: new Map(),
-                    ownerId: session.ownerId
-                };
-
-                liveRooms.set(message.streamId, room);
+                const room = liveRooms.get(message.streamId) || {publisher:null,viewers:new Map(),ownerId:session.ownerId};
+                liveRooms.set(message.streamId,room);
 
                 if (message.role === "publisher") {
-                    if (
-                        session.ownerId !== decoded.uid &&
-                        decoded.email !== "thomaxthan4@gmail.com"
-                    ) {
-                        throw new Error(
-                            "Only the stream owner can publish."
-                        );
-                    }
-
-                    if (
-                        room.publisher &&
-                        room.publisher.ws.readyState === WebSocket.OPEN
-                    ) {
-                        throw new Error(
-                            "A creator is already connected."
-                        );
-                    }
-
-                    client = {
-                        id: crypto.randomBytes(8).toString("hex"),
-                        uid: decoded.uid,
-                        role: "publisher",
-                        streamId: message.streamId,
-                        ws
-                    };
-
+                    if (session.ownerId !== decoded.uid && decoded.email !== "thomaxthan4@gmail.com") throw new Error("Only the stream owner can publish.");
+                    if (room.publisher && room.publisher.ws.readyState === WebSocket.OPEN) throw new Error("A creator is already connected.");
+                    client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"publisher",streamId:message.streamId,ws};
                     room.publisher = client;
-
-                    await firebaseAdmin
-                        .database()
-                        .ref("liveStreams")
-                        .child(message.streamId)
-                        .update({
-                            status: "live",
-                            startedAt: Date.now()
-                        });
-
-                    wsSend(ws, {
-                        type: "ready",
-                        clientId: client.id,
-                        role: "publisher"
-                    });
+                    await firebaseAdmin.database().ref("liveStreams").child(message.streamId).update({status:"live",startedAt:Date.now()});
+                    wsSend(ws,{type:"ready",clientId:client.id,role:"publisher"});
                 } else {
-                    if (
-                        session.status !== "live" ||
-                        !room.publisher ||
-                        room.publisher.ws.readyState !== WebSocket.OPEN
-                    ) {
-                        throw new Error(
-                            "This stream is not live right now."
-                        );
-                    }
-
-                    if (
-                        room.viewers.size >= MAX_LIVE_VIEWERS
-                    ) {
-                        throw new Error(
-                            "This stream has reached its viewer limit."
-                        );
-                    }
-
-                    client = {
-                        id: crypto.randomBytes(8).toString("hex"),
-                        uid: decoded.uid,
-                        role: "viewer",
-                        streamId: message.streamId,
-                        ws
-                    };
-
-                    room.viewers.set(client.id, client);
-
-                    wsSend(ws, {
-                        type: "ready",
-                        clientId: client.id,
-                        role: "viewer"
-                    });
-
-                    wsSend(room.publisher.ws, {
-                        type: "viewer-joined",
-                        clientId: client.id
-                    });
-
-                    await updateLiveViewerCount(
-                        message.streamId,
-                        room
-                    );
+                    if (session.status !== "live" || !room.publisher || room.publisher.ws.readyState !== WebSocket.OPEN) throw new Error("This stream is not live right now.");
+                    if (room.viewers.size >= MAX_LIVE_VIEWERS) throw new Error("This stream has reached its viewer limit.");
+                    client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"viewer",streamId:message.streamId,ws};
+                    room.viewers.set(client.id,client);
+                    wsSend(ws,{type:"ready",clientId:client.id,role:"viewer"});
+                    wsSend(room.publisher.ws,{type:"viewer-joined",clientId:client.id});
+                    await updateLiveViewerCount(message.streamId,room);
                 }
-
                 clearTimeout(authTimer);
             } catch (error) {
-                wsSend(ws, {
-                    type: "error",
-                    message:
-                        error.message ||
-                        "Could not join stream."
-                });
-
+                wsSend(ws,{type:"error",message:error.message || "Could not join stream."});
                 ws.close();
             }
-
             return;
         }
 
         const room = liveRooms.get(client.streamId);
+        if (!room) return wsSend(ws,{type:"error",message:"The stream has ended."});
 
-        if (!room) {
-            return wsSend(ws, {
-                type: "error",
-                message: "The stream has ended."
-            });
-        }
-
-        if (
-            message.type === "request-offer" &&
-            client.role === "viewer"
-        ) {
-            if (room.publisher) {
-                wsSend(room.publisher.ws, {
-                    type: "viewer-joined",
-                    clientId: client.id
-                });
-            }
-
+        if (message.type === "request-offer" && client.role === "viewer") {
+            if (room.publisher) wsSend(room.publisher.ws,{type:"viewer-joined",clientId:client.id});
             return;
         }
 
-        if (
-            message.type === "signal" &&
-            typeof message.to === "string"
-        ) {
-            const target =
-                client.role === "publisher"
-                    ? room.viewers.get(message.to)
-                    : room.publisher;
-
-            if (
-                !target ||
-                (
-                    client.role === "viewer" &&
-                    message.to !== target.id
-                )
-            ) {
-                return;
-            }
-
-            if (
-                !message.data ||
-                !["offer", "answer", "ice"].includes(
-                    message.data.type
-                )
-            ) {
-                return;
-            }
-
-            wsSend(target.ws, {
-                type: "signal",
-                from: client.id,
-                data: message.data
-            });
-
+        if (message.type === "signal" && typeof message.to === "string") {
+            const target = client.role === "publisher"
+                ? room.viewers.get(message.to)
+                : room.publisher;
+            if (!target || (client.role === "viewer" && message.to !== target.id)) return;
+            if (!message.data || !["offer","answer","ice"].includes(message.data.type)) return;
+            wsSend(target.ws,{type:"signal",from:client.id,data:message.data});
             return;
         }
 
-        if (
-            message.type === "publisher-ended" &&
-            client.role === "publisher"
-        ) {
-            try {
-                await firebaseAdmin
-                    .database()
-                    .ref("liveStreams")
-                    .child(client.streamId)
-                    .update({
-                        status: "ended",
-                        endedAt: Date.now(),
-                        viewerCount: 0
-                    });
-            } catch {}
-
+        if (message.type === "publisher-ended" && client.role === "publisher") {
+            try { await firebaseAdmin.database().ref("liveStreams").child(client.streamId).update({status:"ended",endedAt:Date.now(),viewerCount:0}); } catch {}
             for (const viewer of room.viewers.values()) {
-                wsSend(viewer.ws, {
-                    type: "stream-ended"
-                });
-
-                try {
-                    viewer.ws.close();
-                } catch {}
+                wsSend(viewer.ws,{type:"stream-ended"});
+                try { viewer.ws.close(); } catch {}
             }
-
             liveRooms.delete(client.streamId);
         }
     });
 
     ws.on("close", async () => {
         clearTimeout(authTimer);
-
         if (!client) return;
-
         const room = liveRooms.get(client.streamId);
-
         if (!room) return;
-
-        if (
-            client.role === "publisher" &&
-            room.publisher?.id === client.id
-        ) {
+        if (client.role === "publisher" && room.publisher?.id === client.id) {
             room.publisher = null;
-
-            try {
-                await firebaseAdmin
-                    .database()
-                    .ref("liveStreams")
-                    .child(client.streamId)
-                    .update({
-                        status: "ended",
-                        endedAt: Date.now(),
-                        viewerCount: 0
-                    });
-            } catch {}
-
+            try { await firebaseAdmin.database().ref("liveStreams").child(client.streamId).update({status:"ended",endedAt:Date.now(),viewerCount:0}); } catch {}
             for (const viewer of room.viewers.values()) {
-                wsSend(viewer.ws, {
-                    type: "stream-ended"
-                });
-
-                try {
-                    viewer.ws.close();
-                } catch {}
+                wsSend(viewer.ws,{type:"stream-ended"});
+                try { viewer.ws.close(); } catch {}
             }
-
             liveRooms.delete(client.streamId);
         } else {
             room.viewers.delete(client.id);
-
-            await updateLiveViewerCount(
-                client.streamId,
-                room
-            );
-
-            if (
-                !room.publisher &&
-                room.viewers.size === 0
-            ) {
-                liveRooms.delete(client.streamId);
-            }
+            await updateLiveViewerCount(client.streamId,room);
+            if (!room.publisher && room.viewers.size === 0) liveRooms.delete(client.streamId);
         }
     });
 });
 
-// ERROR HANDLER
 
 app.use((err, req, res, next) => {
-    console.error(
-        "SERVER ERROR:",
-        err.message
-    );
+    console.error("SERVER ERROR:", err.message);
 
     req.releaseUploadGate?.();
 
@@ -1956,8 +1206,7 @@ app.use((err, req, res, next) => {
         if (err.code === "LIMIT_FILE_SIZE") {
             return res.status(413).json({
                 success: false,
-                error:
-                    "The video or thumbnail is too large. Maximum size is 1 GB per file."
+                error: "The video or thumbnail is too large. Maximum size is 1 GB per file."
             });
         }
 
@@ -1975,17 +1224,10 @@ app.use((err, req, res, next) => {
     }
 });
 
-// START SERVER
-
 server.listen(PORT, "0.0.0.0", () => {
     console.log("ThoVid server started.");
     console.log("Port:", PORT);
     console.log("Health endpoint: /health");
-    console.log("FFmpeg:", ffmpegPath || "NOT FOUND");
-    console.log("Playback: MP4 / H.264 Baseline / AAC / 720p");
     console.log("WebRTC signaling: /live-signal");
-    console.log(
-        "Maximum live viewers per stream:",
-        MAX_LIVE_VIEWERS
-    );
+    console.log("Maximum live viewers per stream:", MAX_LIVE_VIEWERS);
 });
