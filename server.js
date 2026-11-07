@@ -9,6 +9,8 @@ const { promisify } = require("util");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
 const http = require("http");
+const { spawn } = require("child_process");
+const ffmpegPath = require("ffmpeg-static");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
@@ -42,6 +44,7 @@ const SCOPES = [
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS = 1;
+const FFMPEG_TIMEOUT_MS = 45 * 60 * 1000;
 
 const pipelineAsync = promisify(pipeline);
 
@@ -111,6 +114,99 @@ function cleanup(file) {
     }
 }
 
+
+function transcodeToBrowserMp4(inputPath, outputPath) {
+    return new Promise((resolve, reject) => {
+        if (!ffmpegPath) {
+            reject(new Error(
+                "FFmpeg is unavailable. Install the ffmpeg-static package and redeploy."
+            ));
+            return;
+        }
+
+        const args = [
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostdin",
+            "-y",
+            "-i", inputPath,
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            "-sn",
+            "-dn",
+            "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-profile:v", "main",
+            "-level:v", "4.1",
+            "-tag:v", "avc1",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-ar", "48000",
+            "-ac", "2",
+            "-max_muxing_queue_size", "1024",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            outputPath
+        ];
+
+        let stderr = "";
+        let settled = false;
+        const child = spawn(ffmpegPath, args, {
+            windowsHide: true,
+            stdio: ["ignore", "ignore", "pipe"]
+        });
+
+        const timeout = setTimeout(() => {
+            child.kill("SIGKILL");
+            finish(new Error("Video conversion took too long. Try a shorter or smaller video."));
+        }, FFMPEG_TIMEOUT_MS);
+
+        function finish(error) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+
+            if (error) {
+                cleanup(outputPath);
+                reject(error);
+            } else {
+                try {
+                    const stat = fs.statSync(outputPath);
+                    if (!stat.isFile() || stat.size < 1024) {
+                        throw new Error("FFmpeg created an empty or invalid MP4 file.");
+                    }
+                    resolve({ path: outputPath, size: stat.size });
+                } catch (checkError) {
+                    cleanup(outputPath);
+                    reject(checkError);
+                }
+            }
+        }
+
+        child.stderr.on("data", chunk => {
+            stderr = (stderr + chunk.toString()).slice(-6000);
+        });
+
+        child.on("error", error => {
+            finish(new Error("Could not start FFmpeg: " + error.message));
+        });
+
+        child.on("close", code => {
+            if (code === 0) {
+                finish(null);
+            } else {
+                finish(new Error(
+                    "Video conversion failed. The file may be damaged or use an unsupported format. " +
+                    (stderr.trim() || "FFmpeg exit code: " + code)
+                ));
+            }
+        });
+    });
+}
+
 function statusOf(error) {
     return Number(
         error?.response?.status ||
@@ -172,9 +268,7 @@ async function getAuth() {
         );
 
         const config = credentials.installed || credentials.web;
-
-        if (!config) {
-            throw new Error(
+                    throw new Error(
                 "credentials.json has no installed or web OAuth configuration."
             );
         }
@@ -417,7 +511,8 @@ app.get("/health", (req, res) => {
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
-        playbackQuality: "original",
+        playbackQuality: "browser-compatible-1080p",
+        playbackFormat: "MP4/H.264/AAC",
         liveStreamingEnabled: firebaseAdminReady,
         cors: "enabled"
     });
@@ -445,9 +540,10 @@ app.post(
     upload.fields([
         { name: "video", maxCount: 1 },
         { name: "thumbnail", maxCount: 1 }
-    ]),
+            ]),
     async (req, res) => {
         let localVideo = null;
+        let convertedVideo = null;
         let localThumbnail = null;
 
         try {
@@ -479,25 +575,43 @@ app.post(
                 fileId = videoMeta.id;
                 folderId = videoMeta.parents?.[0] || null;
             } else {
+                // Normalize every upload to MP4/H.264 video + AAC audio.
+                // This avoids the "audio plays but picture is black" problem
+                // caused by codecs that some Chromebooks cannot decode.
+                convertedVideo = path.join(
+                    UPLOAD_DIR,
+                    `${Date.now()}-${crypto.randomBytes(8).toString("hex")}-browser.mp4`
+                );
+
+                console.log("Converting upload to Chromebook-compatible MP4...");
+                const converted = await transcodeToBrowserMp4(
+                    localVideo,
+                    convertedVideo
+                );
+
                 folderId = await createOrFindVideoFolder(
                     videoName,
                     uploadId
                 );
 
+                const storedVideoName =
+                    path.parse(videoName).name.slice(0, 220) + ".mp4";
+
                 const result = await d.files.create({
                     requestBody: {
-                        name: videoName,
+                        name: storedVideoName,
                         parents: [folderId],
-                        description: "ThoVid video",
+                        description: "ThoVid browser-compatible MP4 (H.264/AAC)",
                         appProperties: {
-                            thovidUploadId: uploadId
+                            thovidUploadId: uploadId,
+                            thovidVideoCodec: "h264",
+                            thovidAudioCodec: "aac",
+                            thovidContainer: "mp4"
                         }
                     },
                     media: {
-                        mimeType:
-                            videoFile.mimetype ||
-                            "application/octet-stream",
-                        body: fs.createReadStream(localVideo)
+                        mimeType: "video/mp4",
+                        body: fs.createReadStream(converted.path)
                     },
                     fields: "id,name,mimeType,size,parents,appProperties"
                 });
@@ -558,6 +672,9 @@ app.post(
             cleanup(localVideo);
             localVideo = null;
 
+            cleanup(convertedVideo);
+            convertedVideo = null;
+
             cleanup(localThumbnail);
             localThumbnail = null;
 
@@ -578,17 +695,20 @@ app.post(
                 uploadId,
                 fileId,
                 name: videoMeta.name || videoName,
-                mimeType:
-                    videoMeta.mimeType ||
-                    videoFile.mimetype ||
-                    "application/octet-stream",
+                mimeType: "video/mp4",
                 size: videoMeta.size || videoFile.size,
+                videoCodec: "h264",
+                audioCodec: "aac",
+                container: "mp4",
                 driveUrl:
                     `https://drive.google.com/file/d/${fileId}/view`,
                 previewUrl:
                     `https://drive.google.com/file/d/${fileId}/preview`,
                 streamUrl: `${baseUrl}/stream/${fileId}`,
-                playbackQuality: "original",
+                playbackQuality: "browser-compatible-1080p",
+                playbackFormat: "MP4",
+                videoCodec: "H.264",
+                audioCodec: "AAC",
                 lowQualityFileId: null,
                 thumbnailFileId,
                 thumbnailDriveUrl,
@@ -605,6 +725,7 @@ app.post(
             );
 
             cleanup(localVideo);
+            cleanup(convertedVideo);
             cleanup(localThumbnail);
 
             if (!res.headersSent && !res.destroyed) {
@@ -690,7 +811,7 @@ app.delete("/delete/:fileId", async (req, res) => {
                 return res.status(403).json({
                     success: false,
                     error: "Google Drive denied permission to delete this video."
-                });
+                                        });
             } else {
                 throw error;
             }
@@ -847,7 +968,9 @@ app.get("/stream/:fileId", async (req, res) => {
             return res.status(404).send("Video size is unavailable.");
         }
 
-        const mimeType = meta.data.mimeType || "video/mp4";
+        // Uploads made by this server are normalized to MP4/H.264/AAC.
+        // Use the canonical MIME type so browsers do not guess from the old extension.
+        const mimeType = "video/mp4";
         const rangeHeader = req.headers.range;
 
         let start = 0;
@@ -904,7 +1027,8 @@ app.get("/stream/:fileId", async (req, res) => {
             "Content-Type": mimeType,
             "Content-Length": String(end - start + 1),
             "Accept-Ranges": "bytes",
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": "inline",
             "X-Content-Type-Options": "nosniff"
         };
 
@@ -964,11 +1088,8 @@ app.get("/stream/:fileId", async (req, res) => {
         }
     }
 });
+//--livestream
 
-
-// -------------------- THOVID WEBRTC LIVE STREAMING --------------------
-// This server handles WebRTC signaling only. Media travels directly between
-// the creator and viewers. Free Render is not a guaranteed always-on media host.
 const liveRooms = new Map();
 const MAX_LIVE_VIEWERS = 4;
 const LIVE_WS_PATH = "/live-signal";
@@ -1231,3 +1352,5 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log("WebRTC signaling: /live-signal");
     console.log("Maximum live viewers per stream:", MAX_LIVE_VIEWERS);
 });
+
+        if (!config) {
