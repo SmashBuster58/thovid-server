@@ -412,7 +412,7 @@ app.get("/health", (req, res) => {
     res.set("Cache-Control", "no-store");
 
     res.json({
-        ok: true,
+            ok: true,
         service: "ThoVid Google Drive Server",
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
@@ -511,7 +511,12 @@ app.post(
                     );
                 }
 
-                await makePublic(fileId);
+                // Do not hold the upload response while Google applies sharing.
+                // ThoVid playback uses the authenticated /stream route, so this
+                // permission update can safely finish in the background.
+                makePublic(fileId).catch(error => {
+                    console.error("Background video sharing error:", error.message);
+                });
             }
 
             let thumbnailMeta = await findExistingThumbnail(uploadId);
@@ -552,7 +557,11 @@ app.post(
                     );
                 }
 
-                await makePublic(thumbnailFileId);
+                // Thumbnail requests go through /thumbnail, which is also
+                // authenticated by this server. Public sharing is non-blocking.
+                makePublic(thumbnailFileId).catch(error => {
+                    console.error("Background thumbnail sharing error:", error.message);
+                });
             }
 
             cleanup(localVideo);
@@ -817,7 +826,7 @@ app.get(
             if (!res.headersSent) {
                 res.status(statusOf(error) === 404 ? 404 : 502)
                     .send("Could not load thumbnail.");
-            } else {
+                                } else {
                 res.destroy();
             }
         }
