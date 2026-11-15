@@ -628,6 +628,30 @@ app.post(
     }
 );
 
+// Security: never allow anyone to delete an arbitrary Google Drive file ID.
+async function verifyOwnedVideoFile(req, fileId) {
+    const user = await getBearerUser(req);
+    const snap = await firebaseAdmin.database().ref("videos").get();
+    const entry = Object.entries(snap.val() || {}).find(([,v]) =>
+        v && v.ownerId === user.uid && v.driveFileId === fileId &&
+        hostedByThisServer(v, req)
+    );
+    if (!entry) {
+        const error = new Error("Video not found or you do not own this upload on this server.");
+        error.httpStatus = 403;
+        throw error;
+    }
+    return { user, video: entry[1], videoId: entry[0] };
+}
+
+function hostedByThisServer(video, req) {
+    try {
+        const address = new URL(String(video?.serverBase || ""));
+        return address.protocol === "https:" &&
+            address.hostname.toLowerCase() === String(req.get("host") || "").split(":")[0].toLowerCase();
+    } catch { return false; }
+}
+
 app.delete("/delete/:fileId", async (req, res) => {
     try {
         const fileId = String(req.params.fileId || "").trim();
@@ -649,6 +673,10 @@ app.delete("/delete/:fileId", async (req, res) => {
             });
         }
 
+        const {video:ownedVideo} = await verifyOwnedVideoFile(req, fileId);
+        if (thumbnailFileId && thumbnailFileId !== String(ownedVideo.thumbnailFileId || "")) {
+            return res.status(403).json({success:false,error:"Thumbnail does not belong to this video."});
+        }
         const d = await getDrive();
 
         let parentFolderId = null;
@@ -770,7 +798,7 @@ app.delete("/delete/:fileId", async (req, res) => {
     } catch (error) {
         console.error("DRIVE DELETE ERROR:", error.message);
 
-        res.status(500).json({
+        res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500)).json({
             success: false,
             error: error.message || "Could not delete Google Drive files."
         });
@@ -993,6 +1021,135 @@ async function getBearerUser(req) {
     if (!match) throw new Error("Sign in is required.");
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
+
+// Account deletion is a two-stage, owner-authenticated operation.
+// Each upload server deletes ONLY its own Drive files. A database marker ensures
+// the finalizing server never removes Firebase Auth before the media cleanup.
+function requireRecentSignIn(user) {
+    const signedAt = Number(user.auth_time || 0) * 1000;
+    if (!signedAt || Date.now() - signedAt > 5 * 60 * 1000) {
+        const e = new Error("Please sign in again, then retry account deletion.");
+        e.httpStatus = 401;
+        throw e;
+    }
+}
+
+async function removeOwnedDriveVideo(d, video) {
+    const fileId = String(video.driveFileId || "");
+    if (!validFileId(fileId)) throw Error("Invalid Drive video ID in account.");
+    let folderId = null, uploadId = null, lowId = null;
+    try {
+        const meta = (await d.files.get({fileId,fields:"id,parents,appProperties"})).data;
+        folderId = meta.parents?.[0] || null;
+        uploadId = meta.appProperties?.thovidUploadId || null;
+        lowId = meta.appProperties?.thovid240pId || null;
+    } catch (e) { if (statusOf(e) !== 404) throw e; }
+    let thumb = String(video.thumbnailFileId || "");
+    const thumbnailIds = new Set();
+    if (thumb && validFileId(thumb)) thumbnailIds.add(thumb);
+    if (uploadId) {
+        for (const match of await findByAppProperty("thovidThumbnailFor", uploadId)) {
+            if (validFileId(match.id)) thumbnailIds.add(match.id);
+        }
+    }
+    const removeDriveFile = async id => {
+        if (!id || !validFileId(id)) return;
+        try { await d.files.delete({fileId:id}); }
+        catch (e) { if (statusOf(e) !== 404) throw e; }
+    };
+    for (const id of thumbnailIds) await removeDriveFile(id);
+    await removeDriveFile(lowId);
+    await removeDriveFile(fileId);
+    if (folderId) {
+        const rest = await d.files.list({
+            q:`'${folderId}' in parents and trashed=false`,
+            fields:"nextPageToken,files(id)",pageSize:1
+        });
+        if (!rest.data.files?.length) await removeDriveFile(folderId);
+    }
+}
+
+app.post("/account/delete-media", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const user = await getBearerUser(req);
+        requireRecentSignIn(user);
+        const db = firebaseAdmin.database();
+        const snap = await db.ref("videos").get();
+        const ownVideos = Object.entries(snap.val() || {}).filter(([,v]) =>
+            v?.ownerId === user.uid && v?.driveFileId && hostedByThisServer(v,req));
+        const d = ownVideos.length ? await getDrive() : null;
+        let removed = 0;
+        for (const [id,v] of ownVideos) {
+            const marker = db.ref("accountDeletionProgress").child(user.uid).child("files").child(id);
+            if ((await marker.get()).val() === true) continue;
+            await removeOwnedDriveVideo(d,v);
+            await marker.set(true);
+            removed++;
+        }
+        res.set("Cache-Control","no-store").json({success:true,removed,processed:ownVideos.length});
+    } catch(e) {
+        console.error("ACCOUNT MEDIA DELETE ERROR:",e);
+        res.status(e.httpStatus || 500).json({success:false,error:e.message || "Media cleanup failed."});
+    }
+});
+
+app.post("/account/finalize-delete", async(req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const user = await getBearerUser(req);
+        requireRecentSignIn(user);
+        const db = firebaseAdmin.database();
+        const [videosSnap,channelsSnap,progressSnap] = await Promise.all([
+            db.ref("videos").get(),db.ref("channels").get(),
+            db.ref("accountDeletionProgress").child(user.uid).child("files").get()
+        ]);
+        const videos = videosSnap.val() || {};
+        const channels = channelsSnap.val() || {};
+        const progress = progressSnap.val() || {};
+        const ownedVideos = Object.entries(videos).filter(([,v]) => v?.ownerId === user.uid);
+        for (const [id,v] of ownedVideos) {
+            if (v.driveFileId && progress[id] !== true) {
+                return res.status(409).json({success:false,error:"Uploaded files must be deleted on their hosting servers before account removal."});
+            }
+        }
+        const updates = {};
+        const channelsOwned = new Set();
+        for (const [id,c] of Object.entries(channels)) {
+            if (c?.ownerId === user.uid) {
+                channelsOwned.add(id);updates["channels/"+id] = null;
+                updates["communityPosts/"+id] = null;
+                updates["channelLikes/"+id] = null;
+            }
+        }
+        for (const [id] of ownedVideos) {
+            updates["videos/"+id] = null;
+            updates["videoComments/"+id] = null;
+        }
+        // Remove live sessions and stop any rooms belonging to the user.
+        const liveSnap = await db.ref("liveStreams").get();
+        for (const [id,session] of Object.entries(liveSnap.val() || {})) {
+            if (session?.ownerId !== user.uid) continue;
+            updates["liveStreams/"+id] = null;
+            const room = liveRooms.get(id);
+            if (room) {
+                if (room.publisher?.ws) try { room.publisher.ws.close(); } catch {}
+                for (const viewer of room.viewers.values()) try { viewer.ws.close(); } catch {}
+                liveRooms.delete(id);
+            }
+        }
+        updates["users/"+user.uid] = null;
+        // Delete DB first; a retry can still finish Auth cleanup if interrupted.
+        await db.ref().update(updates);
+        await firebaseAdmin.auth().deleteUser(user.uid);
+        try { await db.ref("accountDeletionProgress").child(user.uid).remove(); }
+        catch (cleanupError) { console.warn("Deletion progress cleanup:", cleanupError.message); }
+        res.set("Cache-Control","no-store").json({success:true,deleted:true});
+    } catch(e) {
+        console.error("ACCOUNT FINALIZE ERROR:",e);
+        res.status(e.httpStatus || 500).json({success:false,error:e.message || "Account cleanup failed."});
+    }
+});
 
 app.get("/live/config", (req, res) => {
     res.set("Cache-Control", "no-store");
