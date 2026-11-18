@@ -53,6 +53,16 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
+// Explicit CORS headers also cover local-file pages whose Origin is "null".
+app.use((req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Range,Authorization");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Length,Content-Range,Accept-Ranges,Content-Type");
+    if (req.method === "OPTIONS") return res.status(204).end();
+    next();
+});
+
 // CORS: supports localhost, hosted HTTPS pages, and local files (Origin: null).
 // This API uses bearer tokens, not cookies, so wildcard origin is valid.
 const liveCors = cors({
@@ -602,7 +612,7 @@ app.post(
                 thumbnailFileId,
                 thumbnailDriveUrl,
                 thumbnailPreviewUrl: thumbnailFileId
-                    ? `${baseUrl}/thumbnail/${thumbnailFileId}`
+                    ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
                     : null
             });
 
@@ -629,19 +639,34 @@ app.post(
 );
 
 // Security: never allow anyone to delete an arbitrary Google Drive file ID.
+async function isAuthorizedMediaDeleter(user) {
+    if (!user || !firebaseAdminReady) return false;
+    if (String(user.email || "").toLowerCase() === "thomaxthan4@gmail.com") return true;
+    const snap = await firebaseAdmin.database().ref("moderators/" + user.uid).get();
+    return snap.exists() && snap.val() === true;
+}
+
 async function verifyOwnedVideoFile(req, fileId) {
     const user = await getBearerUser(req);
     const snap = await firebaseAdmin.database().ref("videos").get();
-    const entry = Object.entries(snap.val() || {}).find(([,v]) =>
-        v && v.ownerId === user.uid && v.driveFileId === fileId &&
-        hostedByThisServer(v, req)
+    const entry = Object.entries(snap.val() || {}).find(([, v]) =>
+        v && String(v.driveFileId || "") === fileId && hostedByThisServer(v, req)
     );
+
     if (!entry) {
-        const error = new Error("Video not found or you do not own this upload on this server.");
+        const error = new Error("Video not found on this server.");
+        error.httpStatus = 404;
+        throw error;
+    }
+
+    const isOwner = entry[1].ownerId === user.uid;
+    const isModerator = !isOwner && await isAuthorizedMediaDeleter(user);
+    if (!isOwner && !isModerator) {
+        const error = new Error("You do not have permission to delete this video.");
         error.httpStatus = 403;
         throw error;
     }
-    return { user, video: entry[1], videoId: entry[0] };
+    return { user, video: entry[1], videoId: entry[0], isModerator };
 }
 
 function hostedByThisServer(video, req) {
@@ -652,158 +677,150 @@ function hostedByThisServer(video, req) {
     } catch { return false; }
 }
 
-app.delete("/delete/:fileId", async (req, res) => {
+async function removeDriveFile(d, fileId) {
+    if (!validFileId(fileId)) return false;
     try {
-        const fileId = String(req.params.fileId || "").trim();
-        const thumbnailFileId = String(
-            req.query.thumbnailFileId || ""
-        ).trim();
+        await d.files.delete({ fileId });
+        return true;
+    } catch (error) {
+        if (statusOf(error) === 404) return true;
+        throw error;
+    }
+}
 
-        if (!validFileId(fileId)) {
-            return res.status(400).json({
-                success: false,
-                error: "Invalid Google Drive video file ID."
-            });
+// Every upload gets its own Drive folder. Remove its video, thumbnail,
+// optional low-quality copy, any other files inside that upload folder,
+// and finally the now-empty folder.
+async function deleteDriveAssetsForVideo(video) {
+    const fileId = String(video?.driveFileId || "").trim();
+    if (!validFileId(fileId)) {
+        throw new Error("This video has no valid Google Drive file ID.");
+    }
+
+    const d = await getDrive();
+    let meta = null;
+    try {
+        meta = (await d.files.get({
+            fileId,
+            fields: "id,parents,appProperties"
+        })).data;
+    } catch (error) {
+        if (statusOf(error) !== 404) throw error;
+    }
+
+    const folderId = meta?.parents?.[0] || null;
+    const uploadId = meta?.appProperties?.thovidUploadId || null;
+    const lowQualityId = meta?.appProperties?.thovid240pId || null;
+    const thumbnailIds = new Set();
+
+    const storedThumbnailId = String(video.thumbnailFileId || "").trim();
+    if (validFileId(storedThumbnailId)) thumbnailIds.add(storedThumbnailId);
+
+    if (uploadId) {
+        const matches = await findByAppProperty("thovidThumbnailFor", uploadId);
+        for (const file of matches) {
+            if (file.id && file.mimeType !== "application/vnd.google-apps.folder") {
+                thumbnailIds.add(file.id);
+            }
         }
+    }
 
-        if (thumbnailFileId && !validFileId(thumbnailFileId)) {
-            return res.status(400).json({
-                success: false,
-                error: "Invalid Google Drive thumbnail file ID."
-            });
-        }
+    if (lowQualityId && validFileId(lowQualityId) && lowQualityId !== fileId) {
+        await removeDriveFile(d, lowQualityId);
+    }
 
-        const {video:ownedVideo} = await verifyOwnedVideoFile(req, fileId);
-        if (thumbnailFileId && thumbnailFileId !== String(ownedVideo.thumbnailFileId || "")) {
-            return res.status(403).json({success:false,error:"Thumbnail does not belong to this video."});
-        }
-        const d = await getDrive();
+    await removeDriveFile(d, fileId);
 
-        let parentFolderId = null;
-        let linkedLowQualityId = null;
-        let videoDeleted = false;
-        let thumbnailDeleted = false;
-        let thumbnailAlreadyDeleted = false;
-        let folderDeleted = false;
+    for (const thumbnailId of thumbnailIds) {
+        if (thumbnailId !== fileId) await removeDriveFile(d, thumbnailId);
+    }
 
+    let folderDeleted = false;
+    let extraFilesDeleted = 0;
+
+    if (folderId && validFileId(folderId)) {
+        let folderMeta = null;
         try {
-            const meta = await d.files.get({
-                fileId,
-                fields: "id,name,parents,appProperties"
-            });
-
-            parentFolderId = meta.data.parents?.[0] || null;
-            linkedLowQualityId =
-                meta.data.appProperties?.thovid240pId || null;
+            folderMeta = (await d.files.get({
+                fileId: folderId,
+                fields: "id,mimeType,appProperties"
+            })).data;
         } catch (error) {
             if (statusOf(error) !== 404) throw error;
         }
 
-        if (
-            linkedLowQualityId &&
-            validFileId(linkedLowQualityId)
-        ) {
-            try {
-                await d.files.delete({
-                    fileId: linkedLowQualityId
-                });
-            } catch (error) {
-                if (statusOf(error) !== 404) {
-                    console.error(
-                        "Could not delete low-quality copy:",
-                        error.message
-                    );
-                }
-            }
-        }
+        // The upload folder is uniquely tagged by the same upload ID.
+        // For legacy folders without tags, only remove it if it is empty.
+        const isOurUploadFolder =
+            folderMeta?.mimeType === "application/vnd.google-apps.folder" &&
+            uploadId &&
+            folderMeta?.appProperties?.thovidUploadId === uploadId;
 
-        try {
-            await d.files.delete({ fileId });
-            videoDeleted = true;
-        } catch (error) {
-            if (statusOf(error) === 404) {
-                videoDeleted = true;
-            } else if (statusOf(error) === 403) {
-                return res.status(403).json({
-                    success: false,
-                    error: "Google Drive denied permission to delete this video."
-                });
-            } else {
-                throw error;
-            }
-        }
-
-        if (thumbnailFileId) {
-            try {
-                await d.files.delete({
-                    fileId: thumbnailFileId
-                });
-
-                thumbnailDeleted = true;
-            } catch (error) {
-                if (statusOf(error) === 404) {
-                    thumbnailDeleted = true;
-                    thumbnailAlreadyDeleted = true;
-                } else if (statusOf(error) === 403) {
-                    return res.status(403).json({
-                        success: false,
-                        videoDeleted,
-                        thumbnailDeleted: false,
-                        error: "Video deleted, but Google Drive denied thumbnail deletion."
-                    });
-                } else {
-                    throw error;
-                }
-            }
-        }
-
-        if (parentFolderId) {
-            try {
+        if (isOurUploadFolder) {
+            let pageToken;
+            do {
                 const children = await d.files.list({
-                    q: `'${parentFolderId}' in parents and trashed=false`,
+                    q: `'${folderId}' in parents and trashed=false`,
                     spaces: "drive",
-                    fields: "files(id,name)",
-                    pageSize: 100
+                    fields: "nextPageToken,files(id)",
+                    pageSize: 100,
+                    pageToken
                 });
-
-                if (!(children.data.files || []).length) {
-                    await d.files.delete({
-                        fileId: parentFolderId
-                    });
-
-                    folderDeleted = true;
+                for (const child of children.data.files || []) {
+                    await removeDriveFile(d, child.id);
+                    extraFilesDeleted++;
                 }
-            } catch (error) {
-                if (statusOf(error) !== 404) {
-                    console.error(
-                        "Folder cleanup error:",
-                        error.message
-                    );
-                }
-            }
+                pageToken = children.data.nextPageToken;
+            } while (pageToken);
         }
 
-        res.json({
-            success: true,
-            deleted: true,
-            videoDeleted,
-            thumbnailDeleted: thumbnailFileId
-                ? thumbnailDeleted
-                : false,
-            thumbnailAlreadyDeleted,
-            folderDeleted,
-            fileId,
-            thumbnailFileId: thumbnailFileId || null
+        const remaining = await d.files.list({
+            q: `'${folderId}' in parents and trashed=false`,
+            spaces: "drive",
+            fields: "files(id)",
+            pageSize: 1
+        });
+
+        if (!(remaining.data.files || []).length) {
+            await removeDriveFile(d, folderId);
+            folderDeleted = true;
+        }
+    }
+
+    return {
+        success: true,
+        videoDeleted: true,
+        thumbnailDeleted: true,
+        folderDeleted,
+        extraFilesDeleted,
+        fileId
+    };
+}
+
+app.delete("/delete/:fileId", async (req, res) => {
+    try {
+        const fileId = String(req.params.fileId || "").trim();
+        if (!validFileId(fileId)) {
+            return res.status(400).json({ success: false, error: "Invalid Google Drive video file ID." });
+        }
+
+        const { video, videoId, isModerator } = await verifyOwnedVideoFile(req, fileId);
+        const result = await deleteDriveAssetsForVideo(video);
+
+        res.set("Cache-Control", "no-store").json({
+            ...result,
+            videoId,
+            deletedByModerator: !!isModerator
         });
     } catch (error) {
         console.error("DRIVE DELETE ERROR:", error.message);
-
         res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500)).json({
             success: false,
             error: error.message || "Could not delete Google Drive files."
         });
     }
 });
+
 app.get(
     ["/thumbnail/:fileId", "/thumbnail/:fileId/"],
     async (req, res) => {
@@ -822,6 +839,12 @@ app.get(
                 fileId,
                 fields: "id,mimeType"
             });
+
+            // Serve image bytes from Google Drive, not through Render.
+            res.set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
+            return res.redirect(302,
+                `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w640`
+            );
 
             const result = await d.files.get(
                 { fileId, alt: "media" },
@@ -885,6 +908,16 @@ app.get("/stream/:fileId", async (req, res) => {
         }
 
         const mimeType = meta.data.mimeType || "video/mp4";
+
+        // Bandwidth saver: Render only validates the ID and redirects.
+        // Google Drive serves the actual video bytes and Range requests.
+        if (String(process.env.STREAM_MODE || "redirect").toLowerCase() !== "proxy") {
+            res.set("Cache-Control", "no-store");
+            return res.redirect(302,
+                `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`
+            );
+        }
+
         const rangeHeader = req.headers.range;
 
         let start = 0;
