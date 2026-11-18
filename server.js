@@ -428,6 +428,8 @@ app.get("/health", (req, res) => {
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
         playbackQuality: "original",
+        playbackMode: "range-proxy",
+        playbackBandwidth: "requested byte ranges only",
         liveStreamingEnabled: firebaseAdminReady,
         cors: "enabled"
     });
@@ -884,120 +886,116 @@ app.get(
     }
 );
 
-app.get("/stream/:fileId", async (req, res) => {
-    let upstream = null;
+// Stream only the byte ranges requested by the browser.
+// Google Drive supports Range on files.get(alt=media), so large videos are not
+// downloaded in full by Render before playback. Render forwards each requested
+// chunk and the browser can seek without fetching the entire file.
+const driveMetadataCache = new Map();
+const DRIVE_METADATA_TTL_MS = 5 * 60 * 1000;
+const MAX_METADATA_CACHE_ENTRIES = 200;
 
+async function getCachedDriveMetadata(d, fileId) {
+    const now = Date.now();
+    const cached = driveMetadataCache.get(fileId);
+    if (cached && cached.expiresAt > now) return cached.data;
+
+    const result = await d.files.get({
+        fileId,
+        fields: "id,name,mimeType,size,modifiedTime,capabilities(canDownload)"
+    });
+
+    const data = result.data;
+    const size = Number(data.size || 0);
+    if (!Number.isSafeInteger(size) || size <= 0) {
+        const error = new Error("Video size is unavailable.");
+        error.httpStatus = 404;
+        throw error;
+    }
+    if (data.capabilities?.canDownload === false) {
+        const error = new Error("Google Drive does not allow this video to be downloaded.");
+        error.httpStatus = 403;
+        throw error;
+    }
+
+    if (driveMetadataCache.size >= MAX_METADATA_CACHE_ENTRIES) {
+        const oldestKey = driveMetadataCache.keys().next().value;
+        if (oldestKey) driveMetadataCache.delete(oldestKey);
+    }
+    driveMetadataCache.set(fileId, {
+        data: { size, mimeType: data.mimeType || "video/mp4", name: data.name || "" },
+        expiresAt: now + DRIVE_METADATA_TTL_MS
+    });
+    return driveMetadataCache.get(fileId).data;
+}
+
+function parseSingleByteRange(header, size) {
+    if (!header) return null;
+    const value = String(header).trim();
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(value);
+    if (!match || value.includes(",")) return { invalid: true };
+
+    let start;
+    let end;
+    if (!match[1]) {
+        const suffixLength = Number(match[2]);
+        if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return { invalid: true };
+        start = Math.max(0, size - suffixLength);
+        end = size - 1;
+    } else {
+        start = Number(match[1]);
+        end = match[2] ? Number(match[2]) : size - 1;
+    }
+
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start < 0 || start >= size || end < start) {
+        return { invalid: true };
+    }
+    return { start, end: Math.min(end, size - 1) };
+}
+
+async function handleDriveStream(req, res, headOnly = false) {
+    let upstream = null;
     try {
         const fileId = String(req.params.fileId || "").trim();
-
         if (!validFileId(fileId)) {
-            return res.status(400).send("Invalid file ID.");
+            return res.status(400).send("Invalid Google Drive file ID.");
         }
 
         const d = await getDrive();
+        const meta = await getCachedDriveMetadata(d, fileId);
+        const range = parseSingleByteRange(req.headers.range, meta.size);
 
-        const meta = await d.files.get({
-            fileId,
-            fields: "id,name,mimeType,size"
-        });
-
-        const size = Number(meta.data.size || 0);
-
-        if (!Number.isSafeInteger(size) || size <= 0) {
-            return res.status(404).send("Video size is unavailable.");
+        if (range?.invalid) {
+            return res.status(416)
+                .set("Accept-Ranges", "bytes")
+                .set("Content-Range", `bytes */${meta.size}`)
+                .end();
         }
 
-        const mimeType = meta.data.mimeType || "video/mp4";
-
-        // Bandwidth saver: Render only validates the ID and redirects.
-        // Google Drive serves the actual video bytes and Range requests.
-        if (String(process.env.STREAM_MODE || "redirect").toLowerCase() !== "proxy") {
-            res.set("Cache-Control", "no-store");
-            return res.redirect(302,
-                `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`
-            );
-        }
-
-        const rangeHeader = req.headers.range;
-
-        let start = 0;
-        let end = size - 1;
-        let status = 200;
-
-        if (rangeHeader) {
-            const match = /^bytes=(\d*)-(\d*)$/.exec(
-                String(rangeHeader).trim()
-            );
-
-            if (
-                !match ||
-                String(rangeHeader).includes(",") ||
-                (!match[1] && !match[2])
-            ) {
-                return res.status(416)
-                    .set("Content-Range", `bytes */${size}`)
-                    .end();
-            }
-
-            if (!match[1]) {
-                const suffix = Number(match[2]);
-
-                if (!Number.isSafeInteger(suffix) || suffix <= 0) {
-                    return res.status(416)
-                        .set("Content-Range", `bytes */${size}`)
-                        .end();
-                }
-
-                start = Math.max(0, size - suffix);
-            } else {
-                start = Number(match[1]);
-                end = match[2] ? Number(match[2]) : size - 1;
-            }
-
-            if (
-                !Number.isSafeInteger(start) ||
-                !Number.isSafeInteger(end) ||
-                start < 0 ||
-                start >= size ||
-                end < start
-            ) {
-                return res.status(416)
-                    .set("Content-Range", `bytes */${size}`)
-                    .end();
-            }
-
-            end = Math.min(end, size - 1);
-            status = 206;
-        }
-
+        const start = range ? range.start : 0;
+        const end = range ? range.end : meta.size - 1;
+        const partial = !!range;
         const headers = {
-            "Content-Type": mimeType,
+            "Content-Type": meta.mimeType,
             "Content-Length": String(end - start + 1),
             "Accept-Ranges": "bytes",
-            "Cache-Control": "public, max-age=3600",
+            // Browser-side caching avoids repeating requests when users replay.
+            "Cache-Control": "private, max-age=3600",
             "X-Content-Type-Options": "nosniff"
         };
+        if (partial) headers["Content-Range"] = `bytes ${start}-${end}/${meta.size}`;
 
-        if (status === 206) {
-            headers["Content-Range"] =
-                `bytes ${start}-${end}/${size}`;
-        }
+        if (headOnly) return res.status(partial ? 206 : 200).set(headers).end();
 
-        const options = {
-            responseType: "stream"
-        };
-
-        if (rangeHeader) {
-            options.headers = {
-                Range: `bytes=${start}-${end}`
-            };
-        }
-
+        // One Google Drive media request per browser range. The stream is piped
+        // directly; no temporary video file or whole-file buffering is used.
         const result = await d.files.get(
             { fileId, alt: "media" },
-            options
+            {
+                responseType: "stream",
+                headers: { Range: `bytes=${start}-${end}` }
+            }
         );
-
         upstream = result.data;
 
         if (req.aborted || res.destroyed) {
@@ -1005,35 +1003,38 @@ app.get("/stream/:fileId", async (req, res) => {
             return;
         }
 
-        res.status(status).set(headers);
-
+        // Drive's documented partial-download API returns the requested range.
+        res.status(partial ? 206 : 200).set(headers);
         await pipelineAsync(upstream, res);
     } catch (error) {
-        if (upstream && !upstream.destroyed) {
-            upstream.destroy();
-        }
-
+        if (upstream && !upstream.destroyed) upstream.destroy();
         if (req.aborted || res.destroyed) return;
 
-        console.error("STREAM ERROR:", error.message);
+        const status = error.httpStatus || statusOf(error);
+        console.error("STREAM ERROR:", {
+            fileId: req.params.fileId,
+            status,
+            message: error.message
+        });
 
         if (!res.headersSent) {
-            const status = statusOf(error);
-
             res.status(
                 status === 404 ? 404 :
                 status === 403 ? 403 :
-                502
+                status === 416 ? 416 : 502
             ).send(
-                status === 404 ? "Video not found." :
+                status === 404 ? "Video not found in Google Drive." :
                 status === 403 ? "Google Drive denied access to this video." :
-                "Could not stream video from Google Drive."
+                "Could not stream the requested video range from Google Drive."
             );
         } else {
             res.destroy();
         }
     }
-});
+}
+
+app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
+app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
 
 
 // -------------------- THOVID WEBRTC LIVE STREAMING --------------------
