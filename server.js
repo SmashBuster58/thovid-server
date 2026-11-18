@@ -53,28 +53,37 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
-// Explicit CORS headers also cover local-file pages whose Origin is "null".
+// CORS must run before every route and before body parsing so even OPTIONS
+// preflight responses and error responses include the required headers.
+// Wildcard origin is intentional: this API authenticates with Bearer tokens,
+// not browser cookies, and the ThoVid page may be opened from file:// (Origin: null).
 app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Range,Authorization");
-    res.setHeader("Access-Control-Expose-Headers", "Content-Length,Content-Range,Accept-Ranges,Content-Type");
-    if (req.method === "OPTIONS") return res.status(204).end();
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+
+    const requestedHeaders = req.headers["access-control-request-headers"];
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        requestedHeaders || "Content-Type, Authorization, Range, Accept"
+    );
+
+    res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+    );
+    res.setHeader("Access-Control-Max-Age", "86400");
+
+    // Some browsers may send this during a private-network preflight.
+    if (req.headers["access-control-request-private-network"] === "true") {
+        res.setHeader("Access-Control-Allow-Private-Network", "true");
+    }
+
+    if (req.method === "OPTIONS") {
+        return res.status(204).end();
+    }
+
     next();
 });
-
-// CORS: supports localhost, hosted HTTPS pages, and local files (Origin: null).
-// This API uses bearer tokens, not cookies, so wildcard origin is valid.
-const liveCors = cors({
-    origin: "*",
-    methods: ["GET", "HEAD", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Range", "Authorization"],
-    exposedHeaders: ["Content-Length", "Content-Range", "Accept-Ranges", "Content-Type"],
-    optionsSuccessStatus: 204,
-    maxAge: 86400
-});
-app.use(liveCors);
-app.options(/.*/, liveCors);
 
 app.use(express.json({ limit: "1mb" }));
 
