@@ -17,7 +17,7 @@ const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number.parseInt(process.env.PORT, 10) || 3000;
 
 let firebaseAdminReady = false;
 try {
@@ -1000,7 +1000,7 @@ app.get(
 
             if (req.aborted || res.destroyed) return;
 
-            console.error("THUMBNAIL ERROR:", error.message);
+            console.warn("THUMBNAIL UNAVAILABLE; returning fallback image:", error.message);
 
             if (!res.headersSent) {
                 if (statusOf(error) === 404) {
@@ -1582,6 +1582,8 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
         );
         const ownedVideoIds = new Set(ownedVideos.map(([id]) => id));
 
+        const updates = {};
+
         // Remove this user's likes/dislikes from videos owned by other creators.
         // Keep the public counters consistent with the removed reaction records.
         for (const [videoId,video] of Object.entries(videos)) {
@@ -1609,7 +1611,6 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
             if (session?.ownerId === ownerUid) ownedLiveIds.add(id);
         }
 
-        const updates = {};
         for (const id of ownedChannelIds) {
             updates["channels/"+id] = null;
             updates["communityPosts/"+id] = null;
@@ -2056,9 +2057,22 @@ app.use((err, req, res, next) => {
     }
 });
 
+server.on("error", (error) => {
+    console.error("HTTP SERVER LISTEN ERROR:", error);
+    // A failed bind must be visible to Render and must not be mistaken for
+    // a healthy server that merely logged its startup message.
+    process.exitCode = 1;
+});
+
+server.on("close", () => {
+    console.error("HTTP SERVER CLOSED unexpectedly.");
+});
+
 server.listen(PORT, "0.0.0.0", () => {
-    console.log("ThoVid server started.");
-    console.log("Port:", PORT);
+    const address = server.address();
+    console.log("ThoVid server started and accepting connections.");
+    console.log("Bound address:", typeof address === "object" && address ? address.address : "unknown");
+    console.log("Port:", typeof address === "object" && address ? address.port : PORT);
     console.log("Health endpoint: /health");
     console.log("WebRTC signaling: /live-signal");
     console.log("Maximum live viewers per stream:", MAX_LIVE_VIEWERS);
