@@ -1761,6 +1761,10 @@ app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
         if (description.length>3000) return res.status(400).json({success:false,error:"Description must be 3,000 characters or fewer."});
         if (!req.file || !/\.html?$/i.test(req.file.originalname||"")) return res.status(400).json({success:false,error:"Upload one .html or .htm game file (20 MB maximum)."});
         if (thumbnail && (!/^https:\/\//i.test(thumbnail) || thumbnail.length>1500)) return res.status(400).json({success:false,error:"Thumbnail must be an HTTPS image URL."});
+        const channelsSnap=await firebaseAdmin.database().ref("channels").get();
+        const channelEntry=Object.entries(channelsSnap.val()||{}).find(([,channel])=>channel&&String(channel.ownerId||"")===String(user.uid));
+        const channelId=channelEntry?String(channelEntry[0]):"";
+        const channelName=channelEntry?String(channelEntry[1].name||"ThoVid creator").trim().slice(0,80):"ThoVid creator";
         const gameId=crypto.randomUUID().replace(/-/g,""), d=await getDrive(), folderId=await getThoVidGamesFolder(), body=new PassThrough();
         body.end(req.file.buffer);
         const created=await d.files.create({
@@ -1768,7 +1772,7 @@ app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
             media:{mimeType:"text/html",body},fields:"id"
         });
         driveFileId=created.data.id;
-        const game={title,name:title,description,thumbnail,ownerId:user.uid,creatorName:String(user.name||user.email||"ThoVid creator").slice(0,80),driveFileId,createdAt:Date.now(),status:"published",views:0,likes:0,dislikes:0};
+        const game={title,name:title,description,thumbnail,ownerId:user.uid,channelId,channelName,creatorName:channelName,driveFileId,createdAt:Date.now(),status:"published",views:0,likes:0,dislikes:0};
         await firebaseAdmin.database().ref("games/"+gameId).set(game);
         return res.status(201).json({success:true,gameId,game});
     } catch(error) {
@@ -1835,6 +1839,107 @@ app.post("/games/:gameId/comments", async (req,res) => {
         const ref=firebaseAdmin.database().ref("gameComments/"+id).push();await ref.set(comment);
         return res.status(201).json({success:true,id:ref.key,comment});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not post comment."}); }
+});
+
+app.post("/games/:gameId/ban-delete", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const moderator=await getBearerUser(req);
+        if (!(await isAuthorizedMediaDeleter(moderator))) {
+            return res.status(403).json({success:false,error:"Moderator access required."});
+        }
+
+        const id=String(req.params.gameId||"").trim();
+        if (!/^[a-f0-9]{32}$/i.test(id)) {
+            return res.status(400).json({success:false,error:"Invalid game ID."});
+        }
+
+        const db=firebaseAdmin.database();
+        const gameRef=db.ref("games/"+id);
+        const gameSnap=await gameRef.get();
+        if (!gameSnap.exists()) return res.status(404).json({success:false,error:"Game record was not found."});
+        const game=gameSnap.val()||{};
+        const driveFileId=String(game.driveFileId||"").trim();
+
+        // Verify the Drive file belongs to this exact ThoVid game before deleting it.
+        if (driveFileId) {
+            if (!validFileId(driveFileId)) return res.status(409).json({success:false,error:"The game's Google Drive file ID is invalid; Firebase data was kept safe."});
+            const d=await getDrive();
+            try {
+                const meta=(await d.files.get({fileId:driveFileId,fields:"id,appProperties"})).data;
+                if (String(meta.appProperties?.thovidGameId||"")!==id) {
+                    return res.status(409).json({success:false,error:"The Google Drive file could not be verified as belonging to this game; nothing was deleted."});
+                }
+                await d.files.delete({fileId:driveFileId});
+            } catch(error) {
+                if (statusOf(error)!==404) throw error;
+                // A missing Drive file is already deleted; continue cleaning its database records.
+            }
+        }
+
+        // The ThoVid Games folder is shared by all games, so delete only this game's file.
+        const updates={};
+        for (const path of ["games/"+id,"gameViews/"+id,"gameVotes/"+id,"gameComments/"+id]) updates[path]=null;
+        await db.ref().update(updates);
+
+        return res.set("Cache-Control","no-store").json({success:true,deleted:true,driveFileDeleted:!!driveFileId,gameId:id});
+    } catch(error) {
+        console.error("THOVID GAME BAN/DELETE ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not ban and delete this game."});
+    }
+});
+
+app.delete("/games/:gameId", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const user=await getBearerUser(req);
+        if (!(await requireActivePremium(user.uid))) return res.status(403).json({success:false,error:"An active ThoVid Premium membership is required to delete your published games."});
+        const id=String(req.params.gameId||"").trim();
+        if (!/^[a-f0-9]{32}$/i.test(id)) return res.status(400).json({success:false,error:"Invalid game ID."});
+        const db=firebaseAdmin.database(), gameRef=db.ref("games/"+id), snap=await gameRef.get();
+        if (!snap.exists()) return res.status(404).json({success:false,error:"Game not found."});
+        const game=snap.val()||{};
+        if (String(game.ownerId||"")!==String(user.uid)) return res.status(403).json({success:false,error:"You can only delete games you uploaded."});
+        const driveFileId=String(game.driveFileId||"").trim();
+        if (driveFileId) {
+            if (!validFileId(driveFileId)) return res.status(409).json({success:false,error:"Invalid Google Drive file ID; game data was kept safe."});
+            const d=await getDrive();
+            try {
+                const meta=(await d.files.get({fileId:driveFileId,fields:"id,appProperties"})).data;
+                if (String(meta.appProperties?.thovidGameId||"")!==id) return res.status(409).json({success:false,error:"Could not verify this Google Drive file belongs to your game; nothing was deleted."});
+                await d.files.delete({fileId:driveFileId});
+            } catch(error) { if(statusOf(error)!==404) throw error; }
+        }
+        const updates={};
+        for(const path of ["games/"+id,"gameViews/"+id,"gameVotes/"+id,"gameComments/"+id])updates[path]=null;
+        await db.ref().update(updates);
+        return res.set("Cache-Control","no-store").json({success:true,deleted:true,gameId:id});
+    } catch(error) {
+        console.error("THOVID OWNER GAME DELETE ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not delete your game."});
+    }
+});
+
+app.delete("/forums/groups/:group/posts/:postId", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const user=await getBearerUser(req);
+        const group=String(req.params.group||""), postId=String(req.params.postId||"");
+        const allowedGroups=new Set(["bugs-and-glitches","feature-requests","questions-and-help","general-discussion","video-ideas","creator-support","channel-feedback","livestreams","games","premium","site-updates","account-help","safety-moderation","playlists","off-topic"]);
+        if(!allowedGroups.has(group)||!postId||postId.includes("/")||postId==="."||postId==="..")return res.status(400).json({success:false,error:"Invalid forum post."});
+        const postRef=firebaseAdmin.database().ref("forums/groups/"+group+"/posts/"+postId);
+        const snap=await postRef.get();
+        if(!snap.exists())return res.status(404).json({success:false,error:"Forum post not found."});
+        const post=snap.val()||{};
+        const isOwner=String(post.authorUid||"")===String(user.uid);
+        const isModerator=await isAuthorizedMediaDeleter(user);
+        if(!isOwner&&!isModerator)return res.status(403).json({success:false,error:"You can only delete your own forum posts."});
+        await postRef.remove();
+        return res.set("Cache-Control","no-store").json({success:true,deleted:true,group,postId});
+    } catch(error) {
+        console.error("THOVID FORUM POST DELETE ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not delete forum post."});
+    }
 });
 // -------------------- END THOVID GAMES --------------------
 
