@@ -12,6 +12,7 @@ const ffmpegPath = require("ffmpeg-static");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
 const http = require("http");
+const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
@@ -44,7 +45,10 @@ const SCOPES = [
 ];
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
-const MAX_CONCURRENT_UPLOADS = 1;
+// Requests are queued FIFO; active concurrency adapts to available container memory.
+const MAX_CONCURRENT_UPLOADS = 2;
+const uploadQueue = [];
+const uploadQueueStates = new Map();
 
 const pipelineAsync = promisify(pipeline);
 
@@ -83,7 +87,7 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
     res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, Range, Accept, X-Requested-With"
+        "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id"
     );
     res.setHeader(
         "Access-Control-Expose-Headers",
@@ -181,6 +185,57 @@ function probeVideoStreams(inputPath) {
     });
 }
 
+// Check the top-level ISO-BMFF atoms so an already browser-compatible MP4
+// with its moov metadata before mdat can skip an unnecessary FFmpeg rewrite.
+function hasFastStartMp4(filePath) {
+    let fd;
+    try {
+        const fileSize = fs.statSync(filePath).size;
+        fd = fs.openSync(filePath, "r");
+        let offset = 0;
+        let moovOffset = -1;
+        let mdatOffset = -1;
+        const header = Buffer.alloc(16);
+
+        while (offset + 8 <= fileSize) {
+            const bytesRead = fs.readSync(fd, header, 0, 8, offset);
+            if (bytesRead !== 8) break;
+
+            let atomSize = header.readUInt32BE(0);
+            const atomType = header.toString("ascii", 4, 8);
+            let headerSize = 8;
+
+            if (atomSize === 1) {
+                const extendedRead = fs.readSync(fd, header, 8, 8, offset + 8);
+                if (extendedRead !== 8) break;
+                const extendedSize = header.readBigUInt64BE(8);
+                if (extendedSize > BigInt(Number.MAX_SAFE_INTEGER)) break;
+                atomSize = Number(extendedSize);
+                headerSize = 16;
+            } else if (atomSize === 0) {
+                atomSize = fileSize - offset;
+            }
+
+            if (atomSize < headerSize || offset + atomSize > fileSize) break;
+            if (atomType === "moov") moovOffset = offset;
+            if (atomType === "mdat") {
+                mdatOffset = offset;
+                break;
+            }
+            offset += atomSize;
+        }
+
+        return moovOffset >= 0 && mdatOffset >= 0 && moovOffset < mdatOffset;
+    } catch (error) {
+        console.warn("Could not inspect MP4 fast-start metadata:", error.message);
+        return false;
+    } finally {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch {}
+        }
+    }
+}
+
 function runFfmpeg(args, outputPath, mode) {
     return new Promise((resolve, reject) => {
         const child = spawn(ffmpegPath, args, {
@@ -239,8 +294,22 @@ async function convertVideoToMp4(inputPath) {
         Math.max(streams.width, streams.height) <= 1920 &&
         !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
 
-    // Even compatible sources are remuxed to put MP4 metadata at the front,
-    // making playback and seeking work reliably with HTTP byte-range requests.
+    // A fast-start MP4 already has its playback metadata at the front.
+    // Keep it as-is: skipping FFmpeg avoids a full extra read/write pass.
+    if (
+        browserCompatible &&
+        path.extname(inputPath).toLowerCase() === ".mp4" &&
+        hasFastStartMp4(inputPath)
+    ) {
+        console.log("VIDEO PROCESSING COMPLETE:", {
+            mode: "compatible-mp4-passthrough",
+            seconds: Math.round((Date.now() - processingStartedAt) / 1000)
+        });
+        return inputPath;
+    }
+
+    // Other compatible sources are remuxed (without re-encoding) to put MP4
+    // metadata at the front for reliable playback and byte-range seeking.
     if (browserCompatible) {
         try {
             await runFfmpeg([
@@ -312,32 +381,94 @@ function safeUploadId(value) {
         : crypto.randomUUID();
 }
 
-function uploadGate(req, res, next) {
-    if (activeUploads >= MAX_CONCURRENT_UPLOADS) {
-        return res.status(429).json({
-            success: false,
-            error: "The upload server is busy. Please try again shortly."
+function getUploadMemoryRatio() {
+    try {
+        const current = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
+        const maximumText = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+        const maximum = maximumText === "max" ? 0 : Number(maximumText);
+        if (Number.isFinite(current) && Number.isFinite(maximum) && maximum > 0) {
+            return current / maximum;
+        }
+    } catch {}
+    return 0;
+}
+
+function getAdaptiveUploadLimit() {
+    const memoryRatio = getUploadMemoryRatio();
+    // Never start another expensive upload while the container is under pressure.
+    if (memoryRatio >= 0.78) return 1;
+    if (memoryRatio >= 0.62) return 2;
+    return MAX_CONCURRENT_UPLOADS;
+}
+
+function refreshUploadQueuePositions() {
+    uploadQueue.forEach((item, index) => {
+        uploadQueueStates.set(item.id, {
+            status: "queued",
+            position: index + 1,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            updatedAt: Date.now()
         });
+    });
+}
+
+function pumpUploadQueue() {
+    while (uploadQueue.length && activeUploads < getAdaptiveUploadLimit()) {
+        const item = uploadQueue.shift();
+        if (item.cancelled || item.res.destroyed || item.req.aborted) continue;
+        activeUploads++;
+        item.req.thovidUploadStartedAt = Date.now();
+        item.req.thovidQueueWaitMs = Date.now() - item.queuedAt;
+        uploadQueueStates.set(item.id, {
+            status: "uploading",
+            position: 0,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            updatedAt: Date.now()
+        });
+        item.req.releaseUploadGate = () => {
+            if (item.released) return;
+            item.released = true;
+            activeUploads = Math.max(0, activeUploads - 1);
+            pumpUploadQueue();
+        };
+        item.res.once("finish", item.req.releaseUploadGate);
+        item.res.once("close", item.req.releaseUploadGate);
+        item.req.once("aborted", item.req.releaseUploadGate);
+        item.next();
     }
+    refreshUploadQueuePositions();
+}
 
-    activeUploads++;
-
-    let released = false;
-
-    const release = () => {
-        if (released) return;
-
-        released = true;
-        activeUploads = Math.max(0, activeUploads - 1);
-    };
-
-    req.releaseUploadGate = release;
-
-    res.once("finish", release);
-    res.once("close", release);
-    req.once("aborted", release);
-
-    next();
+function uploadGate(req, res, next) {
+    const id = String(req.headers["x-thovid-upload-id"] || crypto.randomUUID()).slice(0, 120);
+    req.thovidUploadQueueId = id;
+    const item = { id, req, res, next, queuedAt: Date.now(), cancelled: false, released: false };
+    // Keep queue-status memory bounded on long-running instances.
+    if (uploadQueueStates.size > 1000) {
+        const cutoff = Date.now() - 60 * 60 * 1000;
+        for (const [oldId, oldState] of uploadQueueStates) {
+            if (oldState.updatedAt < cutoff || uploadQueueStates.size > 900) uploadQueueStates.delete(oldId);
+            if (uploadQueueStates.size <= 900) break;
+        }
+    }
+    uploadQueueStates.set(id, {
+        status: "queued",
+        position: uploadQueue.length + 1,
+        activeUploads,
+        capacity: getAdaptiveUploadLimit(),
+        updatedAt: Date.now()
+    });
+    req.once("aborted", () => {
+        item.cancelled = true;
+        const index = uploadQueue.indexOf(item);
+        if (index >= 0) uploadQueue.splice(index, 1);
+        uploadQueueStates.delete(id);
+        refreshUploadQueuePositions();
+    });
+    uploadQueue.push(item);
+    pumpUploadQueue();
 }
 
 async function getAuth() {
@@ -693,6 +824,19 @@ app.get("/upload/status/:uploadId", async (req, res) => {
     }
 });
 
+app.get("/upload/queue-status/:uploadId", (req, res) => {
+    const id = String(req.params.uploadId || "").slice(0, 120);
+    const state = uploadQueueStates.get(id);
+    res.set("Cache-Control", "no-store");
+    if (!state) return res.json({
+        success: true,
+        status: "not-found",
+        activeUploads,
+        capacity: getAdaptiveUploadLimit()
+    });
+    res.json({ success: true, ...state, activeUploads, capacity: getAdaptiveUploadLimit() });
+});
+
 app.get("/auth/status", async (req, res) => {
     try {
         const auth = await getAuth();
@@ -735,6 +879,15 @@ app.post(
 
             localVideo = videoFile.path;
             localThumbnail = thumbnailFile?.path || null;
+
+            console.log("UPLOAD RECEIVED:", {
+                uploadId: String(req.body.uploadId || "pending"),
+                receiveSeconds: req.thovidUploadStartedAt
+                    ? Math.round((Date.now() - req.thovidUploadStartedAt) / 1000)
+                    : null,
+                videoBytes: Number(videoFile.size) || 0,
+                thumbnailBytes: Number(thumbnailFile?.size) || 0
+            });
 
             uploadId = safeUploadId(req.body.uploadId);
             rememberUploadState(uploadId, { status: "processing" });
