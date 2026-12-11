@@ -46,7 +46,9 @@ const SCOPES = [
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 // Requests are queued FIFO; active concurrency adapts to available container memory.
-const MAX_CONCURRENT_UPLOADS = 2;
+// This Render instance has a 512 MiB memory limit. One conversion at a time
+// prevents concurrent FFmpeg jobs from exhausting memory and restarting the service.
+const MAX_CONCURRENT_UPLOADS = 1;
 const uploadQueue = [];
 const uploadQueueStates = new Map();
 
@@ -276,10 +278,14 @@ async function convertVideoToMp4(inputPath) {
     // H.264 8-bit 4:2:0 is already browser-compatible. Do not cap it at 1080p:
     // a forced 1280px transcode was needlessly making large uploads take ages
     // and reducing their resolution/quality.
+    if (!streams.videoCodec) {
+        throw new Error("The uploaded file does not contain a readable video stream. Please choose a video file.");
+    }
     const h264Video = streams.videoCodec === "h264" &&
         streams.pixelFormat === "yuv420p" &&
         !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
-    const aacAudio = !streams.audioCodec || streams.audioCodec === "aac";
+    const hasAudio = !!streams.audioCodec;
+    const aacAudio = !hasAudio || streams.audioCodec === "aac";
 
     if (h264Video && aacAudio &&
         path.extname(inputPath).toLowerCase() === ".mp4" &&
@@ -321,9 +327,12 @@ async function convertVideoToMp4(inputPath) {
         "-i", inputPath,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-sn", "-dn",
+        // H.264/yuv420p requires even dimensions. Some Chromebook/phone
+        // recordings have odd dimensions (e.g. 1365x767), which FFmpeg rejects.
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k",
+        ...(hasAudio ? ["-c:a", "aac", "-b:a", "160k"] : ["-an"]),
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
     await runFfmpeg(args, outputPath, "high-quality compatibility transcode");
@@ -370,8 +379,7 @@ function getUploadMemoryRatio() {
 function getAdaptiveUploadLimit() {
     const memoryRatio = getUploadMemoryRatio();
     // Never start another expensive upload while the container is under pressure.
-    if (memoryRatio >= 0.78) return 1;
-    if (memoryRatio >= 0.62) return 2;
+    if (memoryRatio >= 0.62) return 1;
     return MAX_CONCURRENT_UPLOADS;
 }
 
@@ -774,6 +782,9 @@ app.get("/upload/status/:uploadId", async (req, res) => {
             fileId,
             name: videoMeta.name || "video.mp4",
             mimeType: "video/mp4",
+            format: "mp4",
+            videoWidth: 0,
+            videoHeight: 0,
             size: videoMeta.size || null,
             driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
             previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
@@ -880,12 +891,18 @@ app.post(
             let fileId;
             let folderId;
             let storedVideoSize = Number(videoMeta?.size) || 0;
+            let streamsForResponse = { width: 0, height: 0 };
 
             if (videoMeta) {
                 fileId = videoMeta.id;
                 folderId = videoMeta.parents?.[0] || null;
             } else {
+                try { streamsForResponse = await probeVideoStreams(localVideo); }
+                catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
                 localConvertedVideo = await convertVideoToMp4(localVideo);
+                if (path.extname(localConvertedVideo).toLowerCase() !== ".mp4") {
+                    throw new Error("Video conversion did not produce an MP4 file.");
+                }
                 storedVideoSize = fs.statSync(localConvertedVideo).size;
 
                 folderId = await createOrFindVideoFolder(
@@ -1000,6 +1017,9 @@ app.post(
                 fileId,
                 name: videoMeta.name || videoName,
                 mimeType: "video/mp4",
+                format: "mp4",
+                videoWidth: Number(streamsForResponse?.width) || 0,
+                videoHeight: Number(streamsForResponse?.height) || 0,
                 size: videoMeta.size || storedVideoSize,
                 driveUrl:
                     `https://drive.google.com/file/d/${fileId}/view`,
@@ -2082,6 +2102,7 @@ async function requireActivePremium(uid) {
 app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
     let driveFileId=null;
     try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured on this server."});
         const user=await getBearerUser(req);
         if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Game publishing is temporarily unavailable."});
         if (!(await requireActivePremium(user.uid))) return res.status(403).json({success:false,error:"An active ThoVid Premium membership is required to upload games."});
@@ -2136,6 +2157,7 @@ app.head("/games/:gameId/play", async (req,res) => {
 
 app.get("/games/:gameId/play", async (req,res) => {
     try {
+        if (!firebaseAdminReady) return res.status(503).type("text/plain").send("Game service is temporarily unavailable.");
         const id=String(req.params.gameId||"");
         if(!validThoVidGameId(id)) return res.status(400).send("Invalid game ID.");
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
