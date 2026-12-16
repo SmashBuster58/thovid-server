@@ -1,4 +1,3 @@
-
 const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
@@ -67,6 +66,14 @@ function rememberUploadState(uploadId, state) {
     if (!uploadId) return;
     uploadJobStates.delete(uploadId);
     uploadJobStates.set(uploadId, { ...state, updatedAt: Date.now() });
+
+    // The queue entry is stale once the job is past "receiving". If it stays,
+    // /upload/status keeps answering "pending" and never reports the result.
+    if (state.status === "completed" || state.status === "failed") {
+        uploadQueueStates.delete(uploadId);
+    } else if (state.status === "processing") {
+        uploadQueueStates.set(uploadId, { status: "processing", position: 0, updatedAt: Date.now() });
+    }
     while (uploadJobStates.size > MAX_UPLOAD_JOB_STATES) {
         const oldestId = uploadJobStates.keys().next().value;
         uploadJobStates.delete(oldestId);
@@ -74,6 +81,15 @@ function rememberUploadState(uploadId, state) {
 }
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Wipe leftover temp files from crashed runs at startup.
+try {
+    for (const name of fs.readdirSync(UPLOAD_DIR)) {
+        try { fs.rmSync(path.join(UPLOAD_DIR, name), { force: true, recursive: true }); } catch {}
+    }
+    console.log("Cleared leftover temp files from upload directory.");
+} catch (error) {
+    console.warn("Could not clean upload directory:", error.message);
+}
 
 app.disable("x-powered-by");
 
@@ -503,7 +519,7 @@ function pumpUploadQueue() {
 }
 
 function uploadGate(req, res, next) {
-    const id = String(req.headers["x-thovid-upload-id"] || crypto.randomUUID()).slice(0, 120);
+    const id = safeUploadId(req.headers["x-thovid-upload-id"]);
     req.thovidUploadQueueId = id;
     const item = {
         id, req, res, next,
@@ -876,7 +892,7 @@ app.get("/health", (req, res) => {
     res.set("Cache-Control", "no-store");
 
     res.json({
-            ok: true,
+        ok: true,
         service: "ThoVid Google Drive Server",
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
@@ -884,6 +900,10 @@ app.get("/health", (req, res) => {
         queuedUploads: uploadQueue.length,
         queueIds: uploadQueue.map(item => item.id),
         queueStatesTracked: uploadQueueStates.size,
+        liveRecordingWorkers: [...liveRecordingWorkers],
+        processingUploads: [...uploadJobStates]
+            .filter(([, s]) => s.status === "processing")
+            .map(([id]) => id),
         playbackQuality: "mp4-h264-aac",
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
@@ -3221,7 +3241,7 @@ async function processLiveRecording(streamId) {
                     fields:"nextPageToken,files(id,name,mimeType,size)"
                 });
                 for (const file of page.data.files || []) {
-                    const match = String(file.name || "").match(/^segment-(\\d+)\\.bin$/i);
+                    const match = String(file.name || "").match(/^segment-(\d+)\.bin$/i);
                     if (!match || file.mimeType === "application/vnd.google-apps.folder") continue;
                     const index = Number(match[1]);
                     if (!Number.isSafeInteger(index)) continue;
@@ -3778,6 +3798,17 @@ app.use((error, req, res, next) => {
     // Otherwise one malformed/oversized Chromebook upload can occupy a slot
     // indefinitely and make later uploads appear stuck.
     req.releaseUploadGate?.();
+    // Also clear the queue entry so /upload/status does not report "receiving" forever.
+    if (req.thovidUploadQueueId) {
+        uploadQueueStates.set(req.thovidUploadQueueId, {
+            status: "cancelled",
+            position: 0,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            error: error?.message || "Upload failed while receiving the file.",
+            updatedAt: Date.now()
+        });
+    }
 
     if (res.headersSent || res.destroyed) return next(error);
     // Preserve Access-Control-Allow-Origin from the CORS middleware. Replacing
@@ -3805,7 +3836,9 @@ const server = http.createServer(app);
 server.requestTimeout = 0;
 server.timeout = 0;
 server.keepAliveTimeout = 120000;
-server.headersTimeout = 66000;
+// Must be GREATER than keepAliveTimeout, otherwise sockets are closed under
+// the proxy's feet and Render returns 502 (which the browser reports as CORS).
+server.headersTimeout = 125000;
 const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
