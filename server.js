@@ -917,7 +917,9 @@ app.post(
                 thumbnailBytes: Number(thumbnailFile?.size) || 0
             });
 
-            uploadId = safeUploadId(req.body.uploadId);
+            // Use the same ID the browser sends in X-ThoVid-Upload-Id.
+            // The upload-status endpoint is polled with that ID after a proxy/network interruption.
+            uploadId = safeUploadId(req.headers["x-thovid-upload-id"] || req.body.uploadId || req.thovidUploadQueueId);
             rememberUploadState(uploadId, { status: "processing" });
             const d = await getDrive();
 
@@ -1973,7 +1975,7 @@ app.get("/premium/admin-list", async (req, res) => {
 // This server handles WebRTC signaling only. Media travels directly between
 // the creator and viewers. Free Render is not a guaranteed always-on media host.
 const liveRooms = new Map();
-const MAX_LIVE_VIEWERS = 4;
+const MAX_LIVE_VIEWERS = 15;
 const LIVE_WS_PATH = "/live-signal";
 
 function validLiveId(id) {
