@@ -15,8 +15,6 @@ const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
-// A single unexpected error must not take down every upload and live stream on
-// this instance (Render would answer 502 to everything while it restarts).
 process.on("unhandledRejection", reason => console.error("UNHANDLED REJECTION:", reason?.stack || reason));
 process.on("uncaughtException", error => console.error("UNCAUGHT EXCEPTION:", error?.stack || error));
 
@@ -148,14 +146,15 @@ function countPendingUploads() {
 }
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-// Wipe leftover temp files from crashed runs at startup.
+// IMPORTANT: Do not delete the upload directory at startup.
+// Render can restart a service while a queued upload is converting or saving.
+// Removing this directory destroyed the only local copy of accepted uploads.
+// Retain interrupted-job files rather than silently throwing them away.
 try {
-    for (const name of fs.readdirSync(UPLOAD_DIR)) {
-        try { fs.rmSync(path.join(UPLOAD_DIR, name), { force: true, recursive: true }); } catch {}
-    }
-    console.log("Cleared leftover temp files from upload directory.");
+    const retained = fs.readdirSync(UPLOAD_DIR);
+    console.log("Retaining upload working files at startup:", retained.length);
 } catch (error) {
-    console.warn("Could not clean upload directory:", error.message);
+    console.warn("Could not inspect upload directory:", error.message);
 }
 
 app.disable("x-powered-by");
@@ -1581,15 +1580,38 @@ const driveMetadataCache = new Map();
 const DRIVE_METADATA_TTL_MS = 5 * 60 * 1000;
 const MAX_METADATA_CACHE_ENTRIES = 200;
 
+// Drive occasionally answers 429/5xx or resets a connection, especially while the
+// server is also downloading live-recording chunks. Retry those briefly instead of
+// failing the viewer's playback.
+function isDriveRateLimit(error) {
+    return /rate limit|quota|too many requests|userRateLimitExceeded/i.test(String(error?.message || ""));
+}
+async function withDriveRetry(task, attempts = 3) {
+    let lastError;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return await task();
+        } catch (error) {
+            lastError = error;
+            const status = statusOf(error);
+            const transient = status === 429 || status >= 500 || !status ||
+                (status === 403 && isDriveRateLimit(error));
+            if (!transient || attempt === attempts) throw error;
+            await new Promise(resolve => setTimeout(resolve, 400 * attempt * attempt));
+        }
+    }
+    throw lastError;
+}
+
 async function getCachedDriveMetadata(d, fileId) {
     const now = Date.now();
     const cached = driveMetadataCache.get(fileId);
     if (cached && cached.expiresAt > now) return cached.data;
 
-    const result = await d.files.get({
+    const result = await withDriveRetry(() => d.files.get({
         fileId,
         fields: "id,name,mimeType,size,modifiedTime,capabilities(canDownload)"
-    });
+    }));
 
     const data = result.data;
     const size = Number(data.size || 0);
@@ -1693,17 +1715,30 @@ async function findVideoRecordByDriveId(fileId) {
     if (premiumVideoLookupInflight.has(key)) return premiumVideoLookupInflight.get(key);
 
     const lookup = (async () => {
-        const snap = await firebaseAdmin.database().ref("videos")
-            .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
         let found = null;
-        snap.forEach(child => {
-            const video = child.val();
-            if (video && String(video.driveFileId || "") === key) {
-                found = { key: child.key, ...video };
-                return true;
+        try {
+            const snap = await firebaseAdmin.database().ref("videos")
+                .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
+            snap.forEach(child => {
+                const video = child.val();
+                if (video && String(video.driveFileId || "") === key) {
+                    found = { key: child.key, ...video };
+                    return true;
+                }
+                return false;
+            });
+        } catch (queryError) {
+            // The indexed query was refused (for example by database rules). Fall back to
+            // the original full read so playback never breaks because of an optimisation.
+            console.warn("INDEXED VIDEO LOOKUP FAILED; using full read:", queryError.message);
+            const all = (await firebaseAdmin.database().ref("videos").get()).val() || {};
+            for (const [videoKey, video] of Object.entries(all)) {
+                if (video && String(video.driveFileId || "") === key) {
+                    found = { key: videoKey, ...video };
+                    break;
+                }
             }
-            return false;
-        });
+        }
         if (premiumVideoLookupCache.size >= 2000) {
             premiumVideoLookupCache.delete(premiumVideoLookupCache.keys().next().value);
         }
@@ -1806,13 +1841,13 @@ async function handleDriveStream(req, res, headOnly = false) {
 
         // One Google Drive media request per browser range. The stream is piped
         // directly; no temporary video file or whole-file buffering is used.
-        const result = await d.files.get(
+        const result = await withDriveRetry(() => d.files.get(
             { fileId, alt: "media" },
             {
                 responseType: "stream",
                 headers: { Range: `bytes=${start}-${end}` }
             }
-        );
+        ));
         upstream = result.data;
 
         if (req.aborted || res.destroyed) {
@@ -1835,20 +1870,67 @@ async function handleDriveStream(req, res, headOnly = false) {
         });
 
         if (!res.headersSent) {
+            const rateLimited = isDriveRateLimit(error) || status === 429;
             res.status(
+                rateLimited ? 503 :
                 status === 404 ? 404 :
                 status === 403 ? 403 :
                 status === 416 ? 416 : 502
-            ).send(
+            ).set(rateLimited ? { "Retry-After": "5" } : {}).send(
+                rateLimited ? "Google Drive is temporarily rate-limiting this server. Try again in a few seconds." :
                 status === 404 ? "Video not found in Google Drive." :
                 status === 403 ? "Google Drive denied access to this video." :
-                "Could not stream the requested video range from Google Drive."
+                "Could not stream the requested video range from Google Drive. (" +
+                    String(error.message || "unknown error").slice(0, 200) + ")"
             );
         } else {
             res.destroy();
         }
     }
 }
+
+// Diagnostic: open /debug/stream/<fileId> in a browser to see which step fails.
+// Returns only pass/fail and error text, never video data.
+app.get("/debug/stream/:fileId", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const fileId = String(req.params.fileId || "").trim();
+    const report = { fileId, server: req.get("host"), uptimeSeconds: Math.round(process.uptime()), steps: {} };
+    const step = async (name, task) => {
+        const started = Date.now();
+        try {
+            const detail = await task();
+            report.steps[name] = { ok: true, ms: Date.now() - started, ...(detail || {}) };
+        } catch (error) {
+            report.steps[name] = { ok: false, ms: Date.now() - started, status: statusOf(error) || null, error: String(error.message || error).slice(0, 300) };
+        }
+    };
+    if (!validFileId(fileId)) return res.status(400).json({ ...report, error: "Invalid file ID." });
+    await step("firebaseRecord", async () => {
+        const video = await findVideoRecordByDriveId(fileId);
+        return { found: !!video, premiumOnly: video?.premiumOnly === true, title: video ? String(video.title || "").slice(0, 80) : null };
+    });
+    let d = null;
+    await step("driveLogin", async () => { d = await getDrive(); });
+    if (d) {
+        await step("driveMetadata", async () => {
+            const meta = await withDriveRetry(() => d.files.get({ fileId, fields: "id,name,mimeType,size,trashed,capabilities(canDownload)" }));
+            return { name: meta.data.name, mimeType: meta.data.mimeType, size: meta.data.size, trashed: meta.data.trashed === true, canDownload: meta.data.capabilities?.canDownload };
+        });
+        await step("driveFirstBytes", async () => {
+            const result = await withDriveRetry(() => d.files.get({ fileId, alt: "media" }, { responseType: "stream", headers: { Range: "bytes=0-1023" } }));
+            let bytes = 0;
+            await new Promise((resolve, reject) => {
+                result.data.on("data", chunk => { bytes += chunk.length; });
+                result.data.on("end", resolve);
+                result.data.on("error", reject);
+            });
+            return { bytesRead: bytes };
+        });
+    }
+    report.memoryMB = Math.round(process.memoryUsage().rss / 1048576);
+    report.activeLiveRenders = activeLiveRenders;
+    res.json(report);
+});
 
 app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
@@ -1958,16 +2040,50 @@ app.get("/premium/config", (req, res) => {
     });
 });
 
+const PREMIUM_ENTITLEMENT_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+async function normalizePremiumEntitlement(uid, original, now = Date.now()) {
+    if (!original || typeof original !== "object") return null;
+    const entitlementRef = firebaseAdmin.database().ref("premiumEntitlements/" + uid);
+    let record = { ...original };
+    let changed = false;
+    if (record.active === true) {
+        const expiry = Number(record.expiresAt || 0);
+        if (!Number.isFinite(expiry) || expiry <= 0 || expiry <= now) {
+            const expiredAt = expiry > 0 ? expiry : now;
+            record = { ...record, active: false, status: "EXPIRED", expiredAt, cleanupAt: expiredAt + PREMIUM_ENTITLEMENT_RETENTION_MS, updatedAt: now };
+            changed = true;
+        }
+    }
+    if (record.status === "REVOKED") {
+        const revokedAt = Number(record.revokedAt || record.updatedAt || now);
+        record.active = false;
+        if (!Number(record.cleanupAt)) record.cleanupAt = revokedAt + PREMIUM_ENTITLEMENT_RETENTION_MS;
+        changed = true;
+    } else if (record.status === "EXPIRED") {
+        const expiredAt = Number(record.expiredAt || record.expiresAt || now);
+        record.active = false;
+        if (!Number(record.cleanupAt)) record.cleanupAt = expiredAt + PREMIUM_ENTITLEMENT_RETENTION_MS;
+        changed = true;
+    }
+    if ((record.status === "EXPIRED" || record.status === "REVOKED") && Number(record.cleanupAt || 0) <= now) {
+        await entitlementRef.remove();
+        return null;
+    }
+    if (changed) await entitlementRef.set(record);
+    return record;
+}
+async function cleanupPremiumEntitlements() {
+    if (!firebaseAdminReady) return;
+    const snap = await firebaseAdmin.database().ref("premiumEntitlements").get();
+    for (const [uid, record] of Object.entries(snap.val() || {})) await normalizePremiumEntitlement(uid, record);
+}
+
 app.get("/premium/status", async (req, res) => {
     try {
         const user = await getBearerUser(req);
         const ref = firebaseAdmin.database().ref(`premiumEntitlements/${user.uid}`);
-        let record = (await ref.get()).val() || { active: false, status: "INACTIVE" };
-        const expiresAt = Number(record.expiresAt || 0);
-        if (record.active === true && (!expiresAt || expiresAt <= Date.now())) {
-            record = { ...record, active: false, status: "EXPIRED", expiredAt: expiresAt || Date.now(), updatedAt: Date.now() };
-            await ref.set(record);
-        }
+        const original = (await ref.get()).val();
+        let record = await normalizePremiumEntitlement(user.uid, original) || { active: false, status: "INACTIVE" };
         const active = record.active === true && Number(record.expiresAt || 0) > Date.now();
         res.set("Cache-Control", "no-store").json({
             success: true,
@@ -2033,9 +2149,11 @@ app.post("/premium/admin-remove", async (req, res) => {
         const record = {
             ...existing,
             active:false,
-            status:"CANCELLED",
-            cancelledAt:now,
-            cancelledBy:admin.uid,
+            status:"REVOKED",
+            revokedAt:now,
+            revokedBy:admin.uid,
+            cleanupAt:now + PREMIUM_ENTITLEMENT_RETENTION_MS,
+            revokedReason:"admin-revoked",
             updatedAt:now
         };
         await entitlementRef.set(record);
@@ -2182,11 +2300,8 @@ app.get("/premium/admin-list", async (req, res) => {
         const users = usersSnap.val() || {}, channels = channelsSnap.val() || {}, entries = [];
         for (const [uid, original] of Object.entries(entitlementsSnap.val() || {})) {
             if (!original) continue;
-            let record = original;
-            if (record.active === true && Number(record.expiresAt || 0) <= Date.now()) {
-                record = { ...record, active: false, status: "EXPIRED", expiredAt: Number(record.expiresAt || Date.now()), updatedAt: Date.now() };
-                await db.ref(`premiumEntitlements/${uid}`).set(record);
-            }
+            const record = await normalizePremiumEntitlement(uid, original);
+            if (!record) continue;
             const channel = Object.entries(channels).find(([, value]) => value?.ownerId === uid);
             entries.push({
                 uid, email: String(users[uid]?.email || ""),
@@ -2194,7 +2309,8 @@ app.get("/premium/admin-list", async (req, res) => {
                 active: record.active === true && Number(record.expiresAt || 0) > Date.now(),
                 status: String(record.status || "UNKNOWN"), source: String(record.source || ""),
                 plan: String(record.plan || ""), startedAt: Number(record.startedAt || 0),
-                expiresAt: Number(record.expiresAt || 0)
+                expiresAt: Number(record.expiresAt || 0),
+                cleanupAt: Number(record.cleanupAt || 0)
             });
         }
         entries.sort((a, b) => Number(b.active) - Number(a.active) || b.expiresAt - a.expiresAt);
@@ -2205,6 +2321,15 @@ app.get("/premium/admin-list", async (req, res) => {
             .json({ success: false, error: error.message || "Could not load Premium list." });
     }
 });
+
+const premiumEntitlementCleanupTimer = setInterval(() => {
+    cleanupPremiumEntitlements().catch(error => console.warn("Premium entitlement cleanup:", error.message));
+}, 60 * 60 * 1000);
+premiumEntitlementCleanupTimer.unref?.();
+setTimeout(() => {
+    cleanupPremiumEntitlements().catch(error => console.warn("Initial Premium entitlement cleanup:", error.message));
+}, 15000).unref?.();
+
 // ------------------ END THOVID PREMIUM / MANUAL 30-DAY GRANTS ------------------
 
 
